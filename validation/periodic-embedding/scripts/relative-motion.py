@@ -84,7 +84,7 @@ def configuration(geometry, domain, work):
         TYPE='glass', INPUT_GLASS=str(domain.glass), SEED=42, USE_DOUBLE=True, COMOVING=True,
         HINDEPENDENT=False, ROTATE=0., NMESH=0, NMESHSAMPLES=4, LPTORDER=2,
         REDSHIFT=REDSHIFT, INTERPOLATION='cic', COMPENSATE=False, SPHEREMODE=False,
-        PAIRED=False, FIXED=False, IC_FORMAT='hdf5', SAVE_WHITE_NOISE=False, SAVE_SPECTRUM=False,
+        PAIRED=False, FIXED=False, COMPLEMENTARY=False, IC_FORMAT='hdf5', SAVE_WHITE_NOISE=False, SAVE_SPECTRUM=False,
         COSMOLOGY='Planck2018EE+BAO', SPECTRUM='camb', RESCALE_SIGMA8=True, NONLINEAR=False,
         UNIT_L_IN_CM=float(UNIT_L), UNIT_M_IN_G=float(UNIT_M),
         UNIT_V_IN_KMPS=1.0, IC_DIR=str(work.resolve()), IC_PREFIX=geometry,
@@ -153,7 +153,7 @@ def run_member(inputs, geometry, alpha, seed, member):
     factor = np.array([alpha, alpha, alpha if geometry == 'spherical' else 1])
     hierarchy = list(zip(inputs[f'{geometry}_meshes'] * factor, inputs[f'{geometry}_cells_mpc_h']))
     fields = density_samples(inputs['k_h_mpc'], inputs['power_mpc_h3'], hierarchy,
-                              dict(SEED=int(seed), DTYPE=np.float64, PAIRED=bool(member), FIXED=False))
+                              dict(SEED=int(seed), DTYPE=np.float64, PAIRED=bool(member), FIXED=False, COMPLEMENTARY=False))
     g1, g2, aHf1, aHf2 = inputs['growth']
     displacement, velocity = multiresolution_lpt(
         inputs[f'{geometry}_q_mpc_h'], inputs[f'{geometry}_masses'], inputs[f'{geometry}_mass_levels'],

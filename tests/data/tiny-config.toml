@@ -21,6 +21,7 @@ COMPENSATE = false
 SPHEREMODE = false
 PAIRED = false
 FIXED = false
+COMPLEMENTARY = false
 
 IC_DIR = "tests/data"
 IC_PREFIX = "tiny"

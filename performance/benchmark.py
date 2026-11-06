@@ -64,6 +64,7 @@ WORKLOAD = {
     'SPHEREMODE': False,
     'PAIRED': False,
     'FIXED': False,
+    'COMPLEMENTARY': False,
     'IC_PREFIX': 'performance',
     'IC_FORMAT': 'hdf5',
     'SAVE_WHITE_NOISE': False,

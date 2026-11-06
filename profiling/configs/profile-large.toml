@@ -28,6 +28,7 @@ COMPENSATE    = false
 SPHEREMODE    = false
 PAIRED        = false
 FIXED         = false
+COMPLEMENTARY = false
 
 # -- 4. Output -------------------------------------------------------------
 IC_DIR     = "profiling/audit/output-large"

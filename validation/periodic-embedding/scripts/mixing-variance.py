@@ -98,7 +98,7 @@ def measure(inputs, geometry, seeds):
     finest = min(cells)
     measured = {key: [] for key in predicted}
     for seed in seeds:
-        fields = density_samples(k, power, hierarchy, dict(SEED=int(seed), DTYPE=np.float64, PAIRED=False, FIXED=True))
+        fields = density_samples(k, power, hierarchy, dict(SEED=int(seed), DTYPE=np.float64, PAIRED=False, FIXED=True, COMPLEMENTARY=False))
         level = {}
         for j, ((mesh, cell), delta_k) in enumerate(zip(hierarchy, fields)):
             # Production evaluates level j at q + (cell - finest)/2 (the origin shift).

@@ -242,6 +242,164 @@ def white_noise(nvox: IntVec3, seed: Seed = None, dtype: np.dtype = np.float64) 
     return w_k
 
 
+def _target_amplitude(sl, kx, ky, kz, spline, dk):
+    """Target mode amplitude sqrt(P(|k|) / dk^3) on the x-slab ``sl``, zero at DC."""
+    amplitude = np.sqrt(
+        kx[sl, None, None]**2
+        + ky[None, :, None]**2
+        + kz[None, None, :]**2
+    )
+    nonzero_k = amplitude > 0.0
+    np.log(amplitude, out=amplitude, where=nonzero_k)
+    spectrum = np.exp(spline(amplitude))
+    amplitude[...] = spectrum
+    amplitude[~nonzero_k] = 0.0
+    np.divide(amplitude, dk**3, out=amplitude)
+    np.sqrt(amplitude, out=amplitude)
+    return amplitude
+
+
+def _shell_index(sl, nvox):
+    r"""
+    Shell index :math:`\lfloor |\mathbf{k}| / k_f + 1/2 \rfloor` of the modes on an x-slab.
+
+    The fundamental mode is :math:`k_f = 2\pi / (\max(N_i)\,\Delta)` for the
+    cell size :math:`\Delta`. A mode with integer index :math:`i` along an
+    axis of :math:`N` voxels has :math:`|k| / k_f = |i| \max(N_i) / N` there.
+    Forming it from the integers keeps it exact wherever it is representable,
+    so modes on a shell boundary have the same shell for every mesh dtype.
+
+    Parameters
+    ----------
+    sl : slice
+        The x-slab of the ``(Nx, Ny, Nz//2+1)`` rfftn grid.
+    nvox : tuple of int
+        The number of voxels in each dimension of the grid `(Nx, Ny, Nz)`.
+
+    Returns
+    -------
+    shell : ndarray of intp
+        The shell of each mode in the slab.
+    """
+    nx, ny, nz = (int(n) for n in nvox)
+    nmax = int(np.max(nvox))
+    kx2 = (np.rint(scipy.fft.fftfreq(nx)[sl] * nx) * nmax / nx)**2
+    ky2 = (np.rint(scipy.fft.fftfreq(ny) * ny) * nmax / ny)**2
+    kz2 = (np.rint(scipy.fft.rfftfreq(nz) * nz) * nmax / nz)**2
+    shell = kx2[:, None, None] + (ky2[:, None] + kz2[None, :])
+    np.sqrt(shell, out=shell)
+    shell += 0.5
+    np.floor(shell, out=shell)
+    return shell.astype(np.intp)
+
+
+def complementary_shell_factors(
+        kh,
+        pk,
+        nvox: IntVec3,
+        dk: float,
+        field: ComplexField,
+        dtype: np.dtype = np.float64
+) -> RealField:
+    r"""
+    Per-shell amplitude factors that turn a field into its complement.
+
+    Rácz, Kiessling, Csabai & Szapudi (2022, arXiv:2210.15077) pair a
+    simulation with a complement whose shell power makes the pair average
+    to the target spectrum. A shell holds the modes with equal
+    :math:`\lfloor |\mathbf{k}| / k_f + 1/2 \rfloor`, where
+    :math:`k_f = 2\pi / (\max(N_i)\,\Delta)` for the cell size
+    :math:`\Delta`. The original field is :math:`\delta_O = W A`, the white
+    noise ``field`` times the target amplitude :math:`A` that
+    :func:`generate_delta_k` uses, and :math:`r = P_O / P_t` is the shell's
+    mean mode power over the target mean mode power. The complement scales
+    the amplitudes of the shell by
+
+    .. math::
+
+        \sqrt{2 / r - 1} \quad (r < 2), \qquad 1 / r \quad (r \ge 2).
+
+    For :math:`r < 2` the pair then averages to the target,
+    :math:`P_O + P_C = 2 P_t` (eqs. 9 and 11). A shell with :math:`r \ge 2`
+    cannot be compensated, because eq. 9 would need a negative power, and
+    gets :math:`P_C = P_t^2 / P_O` (eq. 12). Eq. 10 of the paper prints the
+    condition as :math:`2 P_O < P_t`; the positivity of eq. 9 and the square
+    root of eq. 11 require :math:`r < 2`.
+
+    The shell sums run over the full Fourier sphere: the stored modes with
+    ``0 < iz < Nz/2`` count twice, those on the ``iz = 0`` plane once. The
+    DC mode and the Nyquist planes of the mesh, which :func:`white_noise`
+    leaves empty, belong to neither sum.
+
+    Parameters
+    ----------
+    kh : ndarray
+        Positive wavenumbers in h/Mpc, in strictly increasing order.
+    pk : ndarray
+        Positive power spectrum values in (Mpc/h)^3 at the target redshift.
+    nvox : tuple of int
+        The number of voxels in each dimension of the grid `(Nx, Ny, Nz)`.
+    dk : float
+        Physical cell spacing in Mpc/h.
+    field : ndarray
+        Complex white-noise modes with the normalization returned by
+        :func:`white_noise`, of shape ``(Nx, Ny, Nz//2+1)``.
+    dtype : np.dtype
+        Real precision of the target amplitudes, as for
+        :func:`generate_delta_k`.
+
+    Returns
+    -------
+    factors : ndarray of float64
+        The amplitude factor of each shell, indexed by :math:`s`. Shells
+        without a target power get the factor 1.
+    """
+    dtype = np.dtype(dtype)
+    nvox = np.asarray(nvox, dtype=np.int64)
+    shape = (int(nvox[0]), int(nvox[1]), int(nvox[2] // 2 + 1))
+    kx, ky, kz = fourier_vectors(nvox, dk, hermitian=True, dtype=dtype)
+    spline = CubicSpline(np.log(kh), np.log(pk), extrapolate=True)
+
+    field = np.asarray(field)
+    if field.shape != shape:
+        raise ValueError(f'field must have shape {shape}')
+
+    # Mode weights per axis: zero on the Nyquist planes, and 2 for the stored
+    # half-space of the last axis, whose conjugates are not stored.
+    weight_x = np.ones(shape[0])
+    weight_x[shape[0] // 2] = 0.0
+    weight_y = np.ones(shape[1])
+    weight_y[shape[1] // 2] = 0.0
+    weight_z = np.full(shape[2], 2.0)
+    weight_z[0] = 1.0
+    weight_z[-1] = 0.0
+
+    nshell = int(np.sqrt(3.0) * np.max(nvox) / 2) + 2
+    measured = np.zeros(nshell)
+    target = np.zeros(nshell)
+    for sl in _x_slabs(shape, np.float64):
+        # The target amplitude vanishes at DC, so DC enters neither sum.
+        power = np.square(_target_amplitude(sl, kx, ky, kz, spline, dk),
+                          dtype=np.float64)
+        power *= (weight_x[sl, None, None] * weight_y[None, :, None]
+                  * weight_z[None, None, :])
+        shell = _shell_index(sl, nvox).ravel()
+        target += np.bincount(shell, weights=power.ravel(), minlength=nshell)
+        power *= np.square(np.abs(field[sl]), dtype=np.float64)
+        measured += np.bincount(shell, weights=power.ravel(), minlength=nshell)
+        del power, shell
+
+    # E|W|^2 = prod(nvox), so r = measured / (prod(nvox) * target).
+    factors = np.ones(nshell)
+    populated = target > 0.0
+    r = measured[populated] / (np.prod(nvox, dtype=np.float64) * target[populated])
+    factor = 1.0 / r
+    compensated = r < 2.0
+    factor[compensated] = np.sqrt(2.0 * factor[compensated] - 1.0)
+    factors[populated] = factor
+    return factors
+
+
 def generate_delta_k(
         kh,
         pk,
@@ -252,6 +410,7 @@ def generate_delta_k(
         seed: Seed = None,
         fixed: bool = False,
         paired: bool = False,
+        shell_factors: RealField | None = None,
         dtype: np.dtype = np.float64
 ) -> ComplexField:
     r"""
@@ -280,6 +439,11 @@ def generate_delta_k(
     paired : bool
         If `True`, generates a paired field by applying a global sign
         flip to the Fourier-space density field.
+    shell_factors : ndarray, optional
+        Amplitude factor of each shell, as returned by
+        :func:`complementary_shell_factors`. If given, the target amplitude
+        of every mode is multiplied by the factor of its shell, which
+        generates the complementary field; the phases are unchanged.
     dtype : np.dtype
         Real precision used for the spectrum grid and generated white noise.
 
@@ -305,19 +469,13 @@ def generate_delta_k(
     delta_k = np.empty(shape, dtype=complex_dtype)
     norm = np.sqrt(np.prod(nvox))
 
+    if shell_factors is not None:
+        shell_factors = np.asarray(shell_factors, dtype=dtype)
+
     for sl in _x_slabs(shape, dtype):
-        amplitude = np.sqrt(
-            kx[sl, None, None]**2
-            + ky[None, :, None]**2
-            + kz[None, None, :]**2
-        )
-        nonzero_k = amplitude > 0.0
-        np.log(amplitude, out=amplitude, where=nonzero_k)
-        spectrum = np.exp(spline(amplitude))
-        amplitude[...] = spectrum
-        amplitude[~nonzero_k] = 0.0
-        np.divide(amplitude, dk**3, out=amplitude)
-        np.sqrt(amplitude, out=amplitude)
+        amplitude = _target_amplitude(sl, kx, ky, kz, spline, dk)
+        if shell_factors is not None:
+            amplitude *= shell_factors[_shell_index(sl, nvox)]
 
         if fixed:
             field_amplitude = np.abs(field[sl])
@@ -331,7 +489,7 @@ def generate_delta_k(
             del field_amplitude, nonzero_field
         else:
             np.multiply(field[sl], amplitude, out=delta_k[sl])
-        del amplitude, nonzero_k, spectrum
+        del amplitude
 
     delta_k[0, 0, 0] = 0.0  # set DC=0 (mean density) as we only need fluctuations
 

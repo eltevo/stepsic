@@ -207,6 +207,7 @@ IC_PARAMS: tuple[Param, ...] = (
     Param('COMOVING', ptype=PType.BOOL, label="Comoving IC"),
     Param('PAIRED', ptype=PType.BOOL, label="Paired IC", condition=lambda P: P.get('LPTORDER') > 0),
     Param('FIXED', ptype=PType.BOOL, label="Fixed-amplitude IC", condition=lambda P: P.get('LPTORDER') > 0),
+    Param('COMPLEMENTARY', ptype=PType.BOOL, label="Complementary IC", condition=lambda P: P.get('LPTORDER') > 0),
     Param('HINDEPENDENT', ptype=PType.BOOL, label="H-independent units"),
     Param('SEED', ptype=PType.INT, label="Random seed"),
     Param('USE_DOUBLE', ptype=PType.BOOL, label="Double precision"),
@@ -296,6 +297,18 @@ IC_CONSTRAINTS: tuple[Constraint, ...] = (
         message=lambda P: (
             f"NMESH=0 (variable-resolution mode) requires TYPE='glass'. "
             f"Got TYPE='{P['TYPE']}'."
+        ),
+        level='error',
+    ),
+
+    # -- Variance-reduction options ------------------------------------
+    Constraint(
+        check=lambda P: not (P.get('COMPLEMENTARY') and P.get('FIXED')),
+        message=lambda P: (
+            "COMPLEMENTARY = true cannot be combined with FIXED = true. "
+            "A fixed IC has the target power in every shell "
+            "(r = P_IC / P_target = 1), so its complement is the paired-fixed IC. "
+            "Set PAIRED = true and FIXED = true instead."
         ),
         level='error',
     ),

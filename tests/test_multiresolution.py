@@ -26,7 +26,7 @@ def test_multiresolution_lpt__aligns_levels_and_blends_linearly_in_mass(tiny_chu
     level_masses = np.array([2.0, 1.0])
     kh = np.geomspace(1e-3, 5.5, 256)
     pk = np.exp(-3.0 * (kh / k_fund) ** 2)
-    params = {"SEED": 7, "DTYPE": np.float64, "PAIRED": False, "FIXED": False}
+    params = {"SEED": 7, "DTYPE": np.float64, "PAIRED": False, "FIXED": False, "COMPLEMENTARY": False}
     positions = create_grid((8, 8, 8), 2.0, return_coords=False) - 0.5
 
     def displacement(masses, fields):

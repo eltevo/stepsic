@@ -9,7 +9,9 @@ from tabulate import tabulate
 
 from stepsic._typing import FloatVec3, RealField
 
-from stepsic.field import cubic_voxels, generate_delta_k, white_noise
+from stepsic.field import (
+    complementary_shell_factors, cubic_voxels, generate_delta_k, white_noise,
+)
 from stepsic.lpt import lpt1, lpt2, log_lpt
 
 
@@ -176,8 +178,10 @@ def density_samples(k_h_mpc, power_mpc_h3, hierarchy, params):
         Each entry contains three integer mesh dimensions and a physical
         cell spacing in Mpc/h, ordered from coarse to fine.
     params : dict
-        ``SEED`` and ``DTYPE`` control white noise; ``PAIRED`` and ``FIXED``
-        control density generation. Each mesh uses the same seed.
+        ``SEED`` and ``DTYPE`` control white noise; ``PAIRED``, ``FIXED`` and
+        ``COMPLEMENTARY`` control density generation. Each mesh uses the same
+        seed. With ``COMPLEMENTARY``, the shell factors come from the finest
+        mesh and apply to every mesh, so all meshes remain one realization.
 
     Yields
     ------
@@ -185,12 +189,19 @@ def density_samples(k_h_mpc, power_mpc_h3, hierarchy, params):
         Density modes of shape ``(Nx, Ny, Nz//2+1)`` for the current mesh.
         The generator releases its field reference before advancing.
     """
+    shell_factors = None
+    if params['COMPLEMENTARY']:
+        nvox, cell_mpc_h = hierarchy[-1]
+        field = white_noise(nvox=nvox, seed=params['SEED'], dtype=params['DTYPE'])
+        shell_factors = complementary_shell_factors(
+            k_h_mpc, power_mpc_h3, nvox, cell_mpc_h, field, params['DTYPE'])
+        del field
     for nvox, cell_mpc_h in hierarchy:
         field = white_noise(nvox=nvox, seed=params['SEED'], dtype=params['DTYPE'])
         delta = generate_delta_k(
             k_h_mpc, power_mpc_h3, nvox, cell_mpc_h, field=field,
             paired=params['PAIRED'], fixed=params['FIXED'],
-            dtype=params['DTYPE'])
+            shell_factors=shell_factors, dtype=params['DTYPE'])
         del field
         yield delta
         del delta

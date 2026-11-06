@@ -124,6 +124,7 @@ COMPENSATE = true      # If `true`, the IC will be generated with a compensation
 SPHEREMODE = false     # If `true`, the IC will be generated in a spherical shell in k-space, otherwise it will be generated in a cubical box in k-space.
 PAIRED = false         # If `true`, the IC will have inverted phases.
 FIXED = false          # If `true`, the IC will have fixed amplitudes.
+COMPLEMENTARY = false  # If `true`, the amplitudes of each |k| shell are rescaled so that the original IC of the same `SEED` and the complementary IC average to the target power spectrum. `PAIRED = true` with `COMPLEMENTARY = true` is the complementary run of Rácz et al. (2022, arXiv:2210.15077). Not combinable with `FIXED`.
 
 # ** Adaptive multiscale (glass + NMESH=0) *****************************
 NMESHSAMPLES = 7       # Number of resolution levels for multiscale IC.

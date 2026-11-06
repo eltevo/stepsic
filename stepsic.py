@@ -40,6 +40,7 @@ from stepsic.cosmology import (
 )
 from stepsic.data import CosmoData
 from stepsic.field import (
+    complementary_shell_factors,
     cubic_voxels,
     generate_delta_k,
     white_noise,
@@ -192,10 +193,14 @@ def main():
                 # Only the final mass sample is exported.
                 nvox, dk = hierarchy[-1]
                 field = white_noise(nvox=nvox, seed=params['SEED'], dtype=params['DTYPE'])
+                shell_factors = None
+                if params['COMPLEMENTARY']:
+                    shell_factors = complementary_shell_factors(
+                        kh, pk, nvox, dk, field, params['DTYPE'])
                 delta_k = generate_delta_k(
                     kh, pk, nvox, dk, field=field,
                     paired=params['PAIRED'], fixed=params['FIXED'],
-                    dtype=params['DTYPE'])
+                    shell_factors=shell_factors, dtype=params['DTYPE'])
 
         else:
             # If the number of mesh points is specified, the script will
@@ -205,7 +210,11 @@ def main():
             nvox, dk = hierarchy[0]
             # White noise field for complete reproducibility
             field = white_noise(nvox=nvox, seed=params['SEED'], dtype=params['DTYPE'])
-            delta_k = generate_delta_k(kh, pk, nvox, dk, field=field, paired=params['PAIRED'], fixed=params['FIXED'], dtype=params['DTYPE'])
+            shell_factors = None
+            if params['COMPLEMENTARY']:
+                shell_factors = complementary_shell_factors(
+                    kh, pk, nvox, dk, field, params['DTYPE'])
+            delta_k = generate_delta_k(kh, pk, nvox, dk, field=field, paired=params['PAIRED'], fixed=params['FIXED'], shell_factors=shell_factors, dtype=params['DTYPE'])
             if not params['SAVE_WHITE_NOISE']:
                 del field  # only read again when saving the white noise
 

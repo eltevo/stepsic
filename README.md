@@ -150,6 +150,7 @@ The `NMESHSAMPLES` parameter sets the number of sampled mesh levels.
 `INTERPOLATION` chooses the grid-to-particle assignment kernel (`ngp`, `cic`, or `tsc`), and `COMPENSATE` applies the corresponding compensation kernel (Cloud-in-Cell does not need compensation).
 
 `SEED`, `PAIRED`, and `FIXED` control the random phases and amplitudes for paired-and-fixed variance-reduction ICs.
+`COMPLEMENTARY` rescales the amplitudes of each $|\mathbf{k}|$ shell of the field so that the original IC of the same `SEED` and the complementary IC average to the target power spectrum; `PAIRED = true` with `COMPLEMENTARY = true` is the complementary run of Rácz, Kiessling, Csabai & Szapudi ([arXiv:2210.15077](https://arxiv.org/abs/2210.15077)), and `COMPLEMENTARY` does not combine with `FIXED`.
 
 ### Cosmology, spectrum, units, and output
 
