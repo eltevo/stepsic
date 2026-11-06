@@ -154,11 +154,11 @@ def main():
             # no mesh mode falls outside the tabulated range.
             kmin = np.pi / np.max(params['LBOX'])
             kmax = 4 * np.pi / hierarchy[-1][1]
-            npoints=2048
-            log.info("Generating the linear power spectrum using CAMB: kmin = %.4e h/Mpc, kmax = %.4e h/Mpc, npoints = %d" % (kmin, kmax, npoints))
-            kh, pk, pk3 = cosmo_camb.get_spectrum( z=0, As=params['AS'], ns=params['NS'],
-                                sigma8_init=params['SIGMA8'] if params['RESCALE_SIGMA8'] else None,
-                                kmin=kmin, kmax=kmax, npoints=npoints)
+            log.info(f'Tabulating the CAMB spectrum for k = {kmin:.4e} - {kmax:.4e} h/Mpc')
+            kh, pk, pk3 = cosmo_camb.get_spectrum(
+                z=0, As=params['AS'], ns=params['NS'],
+                sigma8_init=params['SIGMA8'] if params['RESCALE_SIGMA8'] else None,
+                kmin=kmin, kmax=kmax, npoints=2048)
             pk = pk[0]*D1**2  # Backscale P(k,z=0) with D1^2 to desired `z`
         elif params['SPECTRUM'] == 'input':
             # Should contain 2 rows or columns: log(k) and a scaled log(P^3(k))
