@@ -208,7 +208,7 @@ class CosmoData:
         params : dict
             Dictionary containing the cosmological parameters.
         """
-        M_tot = np.sum(self.mass)
+        M_tot = np.sum(self.mass, dtype=np.float64)
         if params['GEOMETRY'] == 'spherical':
             V_sim = 4/3 * params['R_3D']**3 * np.pi
         elif params['GEOMETRY'] == 'cylindrical':
@@ -223,7 +223,7 @@ class CosmoData:
             log.info(f'Particle masses were rescaled to fit Omega_m = {params["OMEGA_M"]}')
         log.info(f'Minimal particle mass: {np.min(self.mass)*1e11:.6e} Msol')
         log.info(f'Maximal particle mass: {np.max(self.mass)*1e11:.6e} Msol')
-        log.info(f'Total mass in the box: {np.sum(self.mass)*1e11:.6e} Msol')
+        log.info(f'Total mass in the box: {np.sum(self.mass, dtype=np.float64)*1e11:.6e} Msol')
         # Calculate mass statistics after rescaling
         self.mass_list = np.unique(self.mass)
         log.info(f'Number of different masses: {self.mass_list.size}')
