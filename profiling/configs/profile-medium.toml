@@ -41,6 +41,7 @@ SAVE_SPECTRUM = false
 # -- 5. Cosmology ----------------------------------------------------------
 COSMOLOGY = "Planck2018EE+BAO+SN"
 SPECTRUM  = "camb"
+RESCALE_SIGMA8 = true
 NONLINEAR = false
 
 # -- 6. Misc ---------------------------------------------------------------
