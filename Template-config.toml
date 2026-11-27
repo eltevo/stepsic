@@ -21,8 +21,26 @@
 #    "cubical"        Standard periodic box.    TYPE = "grid", "random" or "glass".
 #    "cylindrical"    StePS S^1 x R^2.          TYPE = "glass" or "shell".
 #    "spherical"      StePS R^3.                TYPE = "glass" or "shell".
+#    "dodecahedral"   StePS S^3/I* (Poincare    TYPE = "random" or "glass".
+#                     dodecahedral space).
+#
+#  For "dodecahedral": set R_CURV (curvature radius of S^3, e.g. 3100 Mpc).
+#  TYPE = "random" draws equal-mass particles uniformly on S^3 and folds
+#  them into the dodecahedral fundamental domain, the load for glass
+#  making; production ICs use a glass relaxed by StePS with TYPE = "glass".
+#  LBOX is not used: NMESH is the number of mesh cells across the
+#  domain's width in the chart, 0.3690*R_CURV (1143.8 Mpc for
+#  R_CURV = 3100 Mpc). Requires PERIODIC = [0, 0, 0], COMOVING = true,
+#  NMESH > 0, IC_FORMAT = "hdf5" and LPTORDER = 0 or 1.
+#  PAIRED applies; FIXED and COMPLEMENTARY do not. The output HDF5
+#  contains a /PartType1/Quaternions dataset that StePS uses directly.
 
 GEOMETRY = "cubical"
+
+# ** Dodecahedral geometry *********************************************
+#  Curvature radius of S^3 [Mpc] (or [Mpc/h] if HINDEPENDENT = true).
+#  Only required when GEOMETRY = "dodecahedral".
+# R_CURV = 3100.0
 
 # ** Cubical geometry **************************************************
 #  Box dimensions. LBOX defines all three side lengths. You can use a
@@ -76,13 +94,13 @@ COI = [ 0, 0, 0 ]
 #  TYPE controls how particles are placed in the volume. Options:
 #
 #    "grid"      Regular lattice.             Cubical geometry only.
-#    "random"    Poisson sampling.            Cubical geometry only.
+#    "random"    Poisson sampling.            Cubical / dodecahedral geometry only.
 #    "shell"    Concentric shell filling.    Cylindrical / spherical geometry only.
 #    "glass"     Load a pre-built glass.      Any geometry.
 
 TYPE = "glass"
 
-# ** Cubical geometry **************************************************
+# ** Cubical / dodecahedral geometry ***********************************
 NGRID = 64             # Grid cells per shortest dimension for TYPE = "grid". Other dimensions will be scaled accordingly.
 NPART = 32768          # Total particle count for TYPE = "random". !! Only advised to use with LPTORDER = 0 in pre-glass generation mode. !!
 

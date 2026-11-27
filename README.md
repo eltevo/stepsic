@@ -30,6 +30,7 @@ Supported geometry families:
 - **Cubical/cuboid**: standard boxes with arbitrary aspect ratios and configurable periodic axes.
 - **Spherical**: open StePS $\mathbb{R}^3$ geometry for observer-centric, true zoom-in simulations.
 - **Cylindrical**: StePS $S^1 \times \mathbb{R}^2$ geometry, periodic along the cylinder axis and open in the stereographic radial directions.
+- **Dodecahedral**: StePS $S^3/I^*$ geometry (the Poincaré dodecahedral space) — escaped-particle wrapping with the exact velocity Jacobian, and a `/PartType1/Quaternions` dataset in the output (set `GEOMETRY = "dodecahedral"`, `R_CURV`, and `TYPE = "random"` or `"glass"`; the group, domain and chart live in `stepsic/geometry.py` with unit tests in `tests/test_geometry.py`). The displacement field lives on the I\*-invariant eigenmodes of $S^3$ ($k_n = \sqrt{n(n+2)}/R_{\rm curv}$; the first is $n = 12$) and is continuous across the identified faces: white noise in the domain, repeated on its I\* images, is convolved with a kernel of geodesic distance, short-range on a chart mesh and long-range on the invariant harmonics (`stepsic/field.py`, `stepsic/lpt.py`). For a glass load, set `TYPE = "random"` to draw a Poisson load uniform on $S^3$ (folded into the fundamental domain via the I\* group), run StePS reverse-gravity glass-making on it in an **Einstein-de Sitter** background (the `EdS` cosmology; dark energy would freeze the relaxation), then build the IC from the relaxed glass with `TYPE = "glass"`.
 
 ## Installation
 
@@ -129,15 +130,15 @@ All runtime settings live in one TOML file. The starting point is [Template-conf
 
 ### Geometry and volume
 
-`GEOMETRY` selects the domain. Use `cubical` for conventional boxes, `spherical` for open StePS spheres, and `cylindrical` for StePS cylinders. `LBOX`, `PERIODIC`, and `COI` define the box dimensions, boundary conditions, and center of interest. In StePS geometries, `R_3D`, `D_4D`, `BIN_MODE`, and `NRBINS` additionally define the stereographic projection and its radial mass-resolution bins.
+`GEOMETRY` selects the domain. Use `cubical` for conventional boxes, `spherical` for open StePS spheres, `cylindrical` for StePS cylinders, and `dodecahedral` for the StePS dodecahedral space $S^3/I^*$. `LBOX`, `PERIODIC`, and `COI` define the box dimensions, boundary conditions, and center of interest. In StePS geometries, `R_3D`, `D_4D`, `BIN_MODE`, and `NRBINS` additionally define the stereographic projection and its radial mass-resolution bins. For `dodecahedral`, `R_CURV` sets the curvature radius of $S^3$ and with it the domain, `LBOX` is not used, and `NMESH` is the number of mesh cells across the domain's width in the chart ($0.3690\,R_{\rm curv}$, 1143.8 Mpc for `R_CURV = 3100` Mpc).
 
 For spherical runs, `PERIODIC` is effectively non-periodic in all directions. For cylindrical runs, the axial direction is periodic while the stereographic radial directions are open.
 
 ### Particle load
 
-`TYPE` controls the unperturbed particle distribution. `grid` and `random` are for cubical runs. `shell` builds stereographic spherical or cylindrical pre-glass loads and is mainly used with `LPTORDER = 0`. `glass` reads a pre-relaxed load from `INPUT_GLASS`; this is the normal starting point for science ICs in StePS geometries.
+`TYPE` controls the unperturbed particle distribution. `grid` is for cubical runs, and `random` for cubical and dodecahedral runs. `shell` builds stereographic spherical or cylindrical pre-glass loads and is mainly used with `LPTORDER = 0`. `glass` reads a pre-relaxed load from `INPUT_GLASS`; this is the normal starting point for science ICs in StePS geometries.
 
-The particle-count controls depend on `TYPE`: `NGRID` for a regular cubical grid, `NPART` for a cubical random load, and `NSHELL` with `NRBINS` for shell loads. The template documents the valid combinations and the code validates them at startup.
+The particle-count controls depend on `TYPE`: `NGRID` for a regular cubical grid, `NPART` for a random load, and `NSHELL` with `NRBINS` for shell loads. The template documents the valid combinations and the code validates them at startup.
 
 ### Perturbations and resolution
 
@@ -149,7 +150,7 @@ The particle-count controls depend on `TYPE`: `NGRID` for a regular cubical grid
 The `NMESHSAMPLES` parameter sets the number of sampled mesh levels.
 `INTERPOLATION` chooses the grid-to-particle assignment kernel (`ngp`, `cic`, or `tsc`), and `COMPENSATE` applies the corresponding compensation kernel (Cloud-in-Cell does not need compensation).
 
-`SEED`, `PAIRED`, and `FIXED` control the random phases and amplitudes for paired-and-fixed variance-reduction ICs.
+`SEED`, `PAIRED`, and `FIXED` control the random phases and amplitudes for paired-and-fixed variance-reduction ICs. The `dodecahedral` geometry supports `PAIRED` but not `FIXED` or `COMPLEMENTARY`.
 `COMPLEMENTARY` rescales the amplitudes of each $|\mathbf{k}|$ shell of the field so that the original IC of the same `SEED` and the complementary IC average to the target power spectrum; `PAIRED = true` with `COMPLEMENTARY = true` is the complementary run of Rácz, Kiessling, Csabai & Szapudi ([arXiv:2210.15077](https://arxiv.org/abs/2210.15077)), and `COMPLEMENTARY` does not combine with `FIXED`.
 
 ### Cosmology, spectrum, units, and output
