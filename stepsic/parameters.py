@@ -307,8 +307,8 @@ IC_CONSTRAINTS: tuple[Constraint, ...] = (
         level='warning',
     ),
     Constraint(
-        check=lambda P: P.get('GEOMETRY') != 'dodecahedral' or P.get('LPTORDER') == 0,
-        message=lambda P: "GEOMETRY='dodecahedral' supports LPTORDER = 0.",
+        check=lambda P: P.get('GEOMETRY') != 'dodecahedral' or P.get('LPTORDER') in (0, 1),
+        message=lambda P: "GEOMETRY='dodecahedral' supports LPTORDER = 0 and 1.",
         level='error',
     ),
     Constraint(

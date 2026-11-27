@@ -17,12 +17,17 @@
 from __future__ import annotations
 from stepsic._typing import ComplexField, FloatVec3, IntVec3, RealField, Seed
 
+import functools
 import logging
+from typing import NamedTuple
 
 import scipy
+import scipy.fft
 import numpy as np
+from numpy.typing import NDArray
 from scipy.interpolate import CubicSpline
 
+from stepsic import geometry
 from stepsic.rng import philox_complex_gaussian
 
 log = logging.getLogger(__name__)
@@ -496,3 +501,545 @@ def generate_delta_k(
     if paired:
         np.negative(delta_k, out=delta_k)
     return delta_k
+
+# --- Invariant harmonics of the dodecahedral space -------------------------
+#
+# The Laplacian on the unit S^3 has eigenvalues -n(n+2), and its degree-n
+# eigenspace has dimension (n+1)^2. On S^3/I* only the modes invariant under
+# I* remain: none for 0 < n < 12, and their counts are given by
+# invariant_multiplicity. The harmonics are written in Wigner functions on
+# SU(2) = S^3 and evaluated through an Euler-angle grid.
+
+def invariant_multiplicity(n: int) -> int:
+    r"""
+    Number of I*-invariant modes in each row of the degree-n eigenspace.
+
+    The count is the character average
+    :math:`(1/120) \sum_g \sin((n+1)\psi_g) / \sin\psi_g` with
+    :math:`\cos\psi_g = g_0`: one at n = 0, 12, 20, 24, 30, 32, 36, ... and
+    zero for the other n < 40.
+    """
+    g = geometry.istar()
+    q0 = np.clip(g[:, 0], -1.0, 1.0)
+    psi = np.arccos(q0)
+    s = np.sin(psi)
+    chi = np.empty(len(psi))
+    near = np.abs(s) < 1e-9  # g = +-1
+    chi[~near] = np.sin((n + 1) * psi[~near]) / s[~near]
+    chi[near] = (n + 1) * np.where(q0[near] > 0, 1.0, (-1.0) ** n)
+    return int(round(chi.sum() / len(g)))
+
+
+def invariant_n_list(n_max: int) -> list[int]:
+    """Degrees n <= n_max that carry I*-invariant modes."""
+    return [n for n in range(0, n_max + 1) if invariant_multiplicity(n) > 0]
+
+
+# Degrees per block in the kernel sums, which bounds the (degrees, angles)
+# temporaries.
+_DEGREES_PER_BLOCK = 256
+
+
+def zonal_kernel(coefficients: NDArray, chi: NDArray, R_curv: float) -> NDArray:
+    r"""
+    Kernel of geodesic angle with the Funk-Hecke coefficients ``coefficients``.
+
+    Convolution on the S^3 of radius R with a kernel of the geodesic angle
+    chi alone multiplies the degree-n eigenspace by its Funk-Hecke
+    coefficient lambda_n. For lambda_n = ``coefficients[n]``, n = 0, 1, ...,
+
+    .. math::
+        K(\chi) = \frac{1}{2\pi^2 R^3} \sum_n \lambda_n (n+1)
+                  \frac{\sin((n+1)\chi)}{\sin\chi},
+
+    for chi in [0, pi), with the limit
+    :math:`\sum_n \lambda_n (n+1)^2 / (2\pi^2 R^3)` at chi = 0.
+    :func:`funk_hecke` is its inverse.
+    """
+    coefficients = np.asarray(coefficients, dtype=np.float64)
+    chi = np.asarray(chi, dtype=np.float64)
+    sin_chi = np.sin(chi)
+    pole = chi < 1e-12
+    out = np.zeros(chi.shape)
+    for start in range(0, len(coefficients), _DEGREES_PER_BLOCK):
+        degree = np.arange(start, min(start + _DEGREES_PER_BLOCK, len(coefficients)))
+        weight = coefficients[degree] * (degree + 1.0)
+        out[~pole] += weight @ np.sin(np.outer(degree + 1.0, chi[~pole]))
+        out[pole] += np.sum(weight * (degree + 1.0))
+    out[~pole] /= sin_chi[~pole]
+    return out / (2.0 * np.pi**2 * R_curv**3)
+
+
+def funk_hecke(kernel: NDArray, chi: NDArray, degrees: NDArray, R_curv: float) -> NDArray:
+    r"""
+    Funk-Hecke coefficients lambda_n of a kernel tabulated on a uniform chi grid.
+
+    .. math::
+        \lambda_n = \frac{4\pi R^3}{n+1}
+                    \int_0^{\chi_{\max}} K(\chi) \sin((n+1)\chi) \sin\chi \, d\chi,
+
+    by the trapezoid rule on ``chi`` = [0, chi_max]. The kernel must vanish
+    smoothly at chi_max, or chi_max must be pi; the integrand is then even
+    about 0 and flat at chi_max, and the rule converges faster than any
+    power of the step.
+    """
+    kernel = np.asarray(kernel, dtype=np.float64)
+    chi = np.asarray(chi, dtype=np.float64)
+    degrees = np.asarray(degrees)
+    weight = np.full(chi.shape, chi[1] - chi[0])
+    weight[0] *= 0.5
+    weight[-1] *= 0.5
+    integrand = kernel * np.sin(chi) * weight
+    out = np.empty(len(degrees))
+    for start in range(0, len(degrees), _DEGREES_PER_BLOCK):
+        block = slice(start, start + _DEGREES_PER_BLOCK)
+        out[block] = np.sin(np.outer(degrees[block] + 1.0, chi)) @ integrand
+    return 4.0 * np.pi * R_curv**3 / (degrees + 1.0) * out
+
+
+# Euler-grid nodes in beta beyond the outermost points. The truncated
+# B-spline prefilter's error falls by 0.268 per node, so it is below 1e-7
+# where the points sit.
+_BETA_PAD = 13
+
+
+def angular_momentum(j: int) -> tuple[NDArray, NDArray, NDArray]:
+    """J_x, J_y, J_z of spin j in the basis |j m>, m = j, j-1, ..., -j."""
+    m = np.arange(j, -j - 1, -1)
+    raising = np.zeros((2 * j + 1, 2 * j + 1), dtype=complex)
+    for k in range(1, 2 * j + 1):
+        raising[k - 1, k] = np.sqrt(j * (j + 1) - m[k] * (m[k] + 1))
+    return ((raising + raising.conj().T) / 2, (raising - raising.conj().T) / 2j,
+            np.diag(m).astype(complex))
+
+
+def _rotation(j: int, q: NDArray) -> NDArray:
+    """Wigner matrix D^j(q) = exp(-i omega n.J) of q = cos(omega/2) + sin(omega/2) n."""
+    vector = q[1:]
+    s = np.linalg.norm(vector)
+    if s < 1e-15:
+        return np.eye(2 * j + 1, dtype=complex) * (1.0 if q[0] > 0 else (-1.0)**(2 * j))
+    jx, jy, jz = angular_momentum(j)
+    value, vec = np.linalg.eigh((vector[0] * jx + vector[1] * jy + vector[2] * jz) / s)
+    return (vec * np.exp(-2j * np.arctan2(s, q[0]) * value)) @ vec.conj().T
+
+
+@functools.lru_cache(maxsize=None)
+def invariant_vectors(j: int) -> NDArray:
+    """
+    Orthonormal basis of the vectors fixed by D^j(g)^T for all g in I*.
+
+    Fixing the generators s and t fixes the whole group, so the rows span
+    the null space of [D(s)^T - 1; D(t)^T - 1]. Shape (mu, 2j+1) with
+    mu = invariant_multiplicity(2j); cached and read-only.
+    """
+    mu = invariant_multiplicity(2 * j)
+    if mu == 0:
+        vectors = np.zeros((0, 2 * j + 1), dtype=complex)
+    else:
+        generators = geometry._GENERATORS[[0, 2]]
+        stack = np.vstack([_rotation(j, g).T - np.eye(2 * j + 1) for g in generators])
+        _, singular, vh = np.linalg.svd(stack)
+        if singular[-mu] > 1e-8:
+            raise RuntimeError(f'j = {j}: no {mu}-dimensional fixed space (singular value {singular[-mu]:.1e})')
+        vectors = vh[-mu:].conj()
+    vectors.setflags(write=False)
+    return vectors
+
+
+@functools.lru_cache(maxsize=None)
+def _jy_eigenvectors(j: int) -> NDArray:
+    """Eigenvectors of J_y as columns, for eigenvalues -j, ..., j; cached and read-only."""
+    vectors = np.linalg.eigh(angular_momentum(j)[1])[1]
+    vectors.setflags(write=False)
+    return vectors
+
+
+def euler_angles(q: NDArray) -> tuple[NDArray, NDArray, NDArray]:
+    """Euler angles (alpha, beta, gamma) with q = q_z(alpha) q_y(beta) q_z(gamma)."""
+    w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+    s, d = np.arctan2(z, w), np.arctan2(x, y)
+    return s - d, 2.0 * np.arctan2(np.hypot(x, y), np.hypot(w, z)), s + d
+
+
+def _bspline_prefilter(grid: NDArray) -> None:
+    """
+    Cubic B-spline coefficients of the grid along axis 0, in place.
+
+    Solves tridiag(1, 4, 1)/6 c = grid by the Thomas algorithm, with zero
+    coefficients beyond the ends; the error this makes falls by a factor
+    0.268 per node from each end.
+    """
+    n = grid.shape[0]
+    scale = np.empty(n)
+    scale[0] = 1.0 / 4.0
+    for i in range(1, n):
+        scale[i] = 1.0 / (4.0 - scale[i - 1])
+    grid[0] *= 6.0 * scale[0]
+    for i in range(1, n):
+        grid[i] *= 6.0
+        grid[i] -= grid[i - 1]
+        grid[i] *= scale[i]
+    for i in range(n - 2, -1, -1):
+        grid[i] -= scale[i] * grid[i + 1]
+
+
+def _bspline_weights(t: NDArray) -> NDArray:
+    """Cubic B-spline weights of nodes floor-1 ... floor+2 at fraction t; shape (4, ...)."""
+    return np.stack([(1 - t)**3, 3 * t**3 - 6 * t**2 + 4, -3 * t**3 + 3 * t**2 + 3 * t + 1,
+                     t**3]) / 6.0
+
+
+class InvariantHarmonics:
+    r"""
+    I*-invariant harmonics of degree n <= n_max on the dodecahedral domain.
+
+    The basis is orthonormal over the domain of the S^3 of radius R,
+
+    .. math::
+        Y_{i m'} = \sqrt{120} \sqrt{\frac{2j+1}{2\pi^2 R^3}}
+                   \sum_m v_i[m] D^j_{m m'}(q h),
+
+    with v_i from :func:`invariant_vectors` and coefficients b_n of shape
+    (mu_n, n+1). The right translation by h = exp(pi/4 e_2) moves the domain
+    to beta near pi/2, where Euler angles are regular; it commutes with the
+    left action of I*, so Y stays an invariant orthonormal basis.
+
+    Values at points come from a grid in (beta, alpha, gamma): FFTs in alpha
+    and gamma, and in beta one matrix product through the J_y eigenvectors.
+    They are interpolated with cubic B-splines, exactly prefiltered in alpha
+    and gamma and by a banded solve in beta. :meth:`analysis` is the exact
+    transpose of :meth:`synthesis`.
+    """
+
+    def __init__(self, n_max: int, R_curv: float, oversample: int = 3):
+        self.R_curv = R_curv
+        self.degrees = [n for n in invariant_n_list(n_max)]
+        self.J = max(self.degrees) // 2
+        self.vectors = {n: invariant_vectors(n // 2) for n in self.degrees}
+        self.eigen = {n: _jy_eigenvectors(n // 2) for n in self.degrees}
+        self.norm = {n: np.sqrt(120.0 * (n + 1) / (2.0 * np.pi**2 * R_curv**3)) for n in self.degrees}
+        self.M = scipy.fft.next_fast_len(oversample * (2 * self.J + 1))
+        self.step = 2.0 * np.pi / self.M
+        half = 2.0 * geometry.vertex_angle()
+        n_beta = int(np.ceil(2 * half / self.step)) + 2 * _BETA_PAD + 1
+        self.beta0 = 0.5 * np.pi - half - _BETA_PAD * self.step
+        self.betas = self.beta0 + self.step * np.arange(n_beta)
+        k = np.arange(-self.J, self.J + 1)
+        self.phase = np.exp(-1j * np.outer(self.betas, k))                # (n_beta, 2J+1)
+        m = np.arange(self.J, -self.J - 1, -1)
+        self.columns = m % self.M
+        self.symbol = (4.0 + 2.0 * np.cos(self.step * m)) / 6.0
+        self.h = np.array([np.cos(np.pi / 4), 0.0, np.sin(np.pi / 4), 0.0])
+        e = np.eye(4)
+        self.rotation = np.array([
+            geometry.quat_mult(geometry.quat_mult(geometry.quat_conj(self.h), e[a + 1]),
+                                   self.h)[1:] for a in range(3)])
+
+    # Transforms between Wigner coefficients and the Euler grid
+    def _block(self, n: int) -> slice:
+        return slice(self.J - n // 2, self.J + n // 2 + 1)
+
+    def _grid_coordinates(self, q: NDArray):
+        alpha, beta, gamma = euler_angles(geometry.quat_mult(q, self.h))
+        coords = []
+        for value, periodic in ((beta - self.beta0, False), (np.mod(alpha, 2 * np.pi), True),
+                                (np.mod(gamma, 2 * np.pi), True)):
+            u = value / self.step
+            base = np.floor(u).astype(np.int64)
+            coords.append((base - 1, _bspline_weights(u - base), periodic))
+        lo = coords[0][0]
+        if lo.min() < 0 or lo.max() + 3 >= len(self.betas):
+            raise ValueError('points lie outside the beta band of the Euler grid')
+        return coords
+
+    def _stencil(self, coords):
+        """Flat grid indices and weights of the 64 B-spline stencil nodes."""
+        (b0, wb, _), (a0, wa, _), (g0, wg, _) = coords
+        M, n_beta = self.M, len(self.betas)
+        for db in range(4):
+            for da in range(4):
+                ia = (a0 + da) % M
+                for dg in range(4):
+                    yield ((b0 + db) * M + ia) * M + (g0 + dg) % M, wb[db] * wa[da] * wg[dg]
+
+    def _synthesize_grid(self, C: dict[int, NDArray]) -> NDArray:
+        """B-spline coefficient grid (n_beta, M, M) of Re sum_j C^j D^j."""
+        size = 2 * self.J + 1
+        Y = np.zeros((size, size, size), dtype=complex)            # [k, m, m']
+        for n, Cn in C.items():
+            U = self.eigen[n]
+            b = self._block(n)
+            Y[b, b, b] += np.einsum('mk,nk,mn->kmn', U, U.conj(), Cn)
+        X = (self.phase @ Y.reshape(size, -1)).reshape(-1, size, size)
+        X /= self.symbol[None, :, None] * self.symbol[None, None, :]
+        grid = np.empty((len(self.betas), self.M, self.M))
+        for l in range(len(self.betas)):
+            G = np.zeros((self.M, self.M), dtype=complex)
+            G[np.ix_(self.columns, self.columns)] = X[l]
+            grid[l] = scipy.fft.fft2(G, workers=-1).real
+        _bspline_prefilter(grid)
+        return grid
+
+    def _gather(self, grid: NDArray, q: NDArray) -> NDArray:
+        flat = grid.reshape(-1)
+        out = np.zeros(len(q))
+        for index, weight in self._stencil(self._grid_coordinates(q)):
+            out += weight * flat[index]
+        return out
+
+    def _analyse_grid(self, q: NDArray, values: NDArray) -> dict[int, NDArray]:
+        """Sums A^j_{mm'} = sum_c values_c conj(D^j_{mm'}(q_c)), by the transposed synthesis."""
+        grid = np.zeros(len(self.betas) * self.M * self.M)
+        for index, weight in self._stencil(self._grid_coordinates(q)):
+            np.add.at(grid, index, weight * values)
+        grid = grid.reshape(len(self.betas), self.M, self.M)
+        _bspline_prefilter(grid)
+        size = 2 * self.J + 1
+        Z = np.empty((len(self.betas), size, size), dtype=complex)
+        for l in range(len(self.betas)):
+            Z[l] = (scipy.fft.ifft2(grid[l], workers=-1) * self.M**2)[np.ix_(self.columns, self.columns)]
+        Z /= self.symbol[None, :, None] * self.symbol[None, None, :]
+        Zk = (self.phase.T @ Z.reshape(len(self.betas), -1)).reshape(size, size, size)
+        A = {}
+        for n in self.degrees:
+            U = self.eigen[n]
+            b = self._block(n)
+            A[n] = np.einsum('mk,nk,kmn->mn', U, U.conj(), Zk[b, b, b])
+        return A
+
+    # The orthonormal invariant basis
+    def _wigner_coefficients(self, b: dict[int, NDArray]) -> dict[int, NDArray]:
+        return {n: self.norm[n] * self.vectors[n].T @ bn for n, bn in b.items()}
+
+    def analysis(self, q: NDArray, values: NDArray) -> dict[int, NDArray]:
+        """Projections b_n[i, m'] = sum_c values_c conj(Y_{i m'}(q_c)) of point values."""
+        A = self._analyse_grid(q, np.asarray(values, dtype=np.float64))
+        return {n: self.norm[n] * self.vectors[n].conj() @ A[n] for n in self.degrees}
+
+    def synthesis(self, b: dict[int, NDArray], q: NDArray) -> NDArray:
+        """Field values Re sum_n sum_{i m'} b_n[i, m'] Y_{i m'}(q) at points q."""
+        return self._gather(self._synthesize_grid(self._wigner_coefficients(b)), q)
+
+    def gradient(self, b: dict[int, NDArray], q: NDArray) -> NDArray:
+        r"""
+        Gradient of the synthesized field on the unit S^3, as R^4 tangent vectors (N, 4).
+
+        The derivative of D(p) along the left-invariant field p e_b is
+        D(p)(-2i J_b), so the coefficients C (-2i J_b)^T synthesize it. A
+        derivative along q e_a is one along p e'_a with
+        e'_a = h^{-1} e_a h, since p = q h.
+        """
+        C = self._wigner_coefficients(b)
+        along = np.empty((len(q), 3))
+        for axis in range(3):
+            Cb = {n: Cn @ (-2j * angular_momentum(n // 2)[axis]).T for n, Cn in C.items()}
+            along[:, axis] = self._gather(self._synthesize_grid(Cb), q)
+        along = along @ self.rotation.T
+        e = np.eye(4)
+        return sum(along[:, a, None] * geometry.quat_mult(q, e[a + 1][None, :]) for a in range(3))
+
+
+# --- Dodecahedral displacement field: spectral budget and noise -------------
+#
+# The potential is white noise on the fundamental domain, repeated on its 120
+# I* images and convolved with a kernel of geodesic distance. The repeated
+# noise has no projection on modes that are not I*-invariant, and the kernel
+# multiplies degree n by its Funk-Hecke coefficient lambda_n. With
+# lambda_n = sqrt(P(k_n)) / k_n^2 and k_n = sqrt(n(n+2)) / R, the potential is
+# a Gaussian field on the invariant modes with power P(k_n), continuous
+# across the identified faces. The kernel is split as in Ewald summation,
+# with the same noise driving a short part convolved on a chart mesh
+# (stepsic/lpt.py) and a long part on the invariant harmonics. Lengths are
+# in the internal units of the run, like R_curv and the tabulated spectrum.
+
+# Split scale a of the Ewald split, per R_CURV (50 Mpc at R_CURV = 3100 Mpc).
+DODECAHEDRAL_SPLIT_SCALE_PER_R = 1.0 / 62.0
+
+# Truncation radius r_t of the short-range kernel, per split scale.
+DODECAHEDRAL_TRUNCATION_PER_SPLIT = 10.0
+
+# The long part carries every invariant degree where |lambda_L| is at least
+# this fraction of lambda, among the degrees whose displacement amplitude
+# lambda k is at least this fraction of the largest.
+DODECAHEDRAL_LONG_TOLERANCE = 1e-3
+
+# The target spectrum is tapered by exp(-(k/k_T)^12), with k_T this fraction
+# of the physical Nyquist wavenumber of the chart mesh at the domain center.
+DODECAHEDRAL_TAPER_FRACTION = 0.9
+
+_TAPER_POWER = 12
+
+# The taper reaches 1e-16 at 1.35 k_T; no degree above that is tabulated.
+_TAPER_END = 1.35
+
+# Quadrature points per period of the fastest integrand on the kernel table.
+_POINTS_PER_PERIOD = 32
+
+# Mesh nodes per batch when drawing noise and making images.
+_NODES_PER_BATCH = 262_144
+
+
+class ShortSplit(NamedTuple):
+    """
+    Ewald split of a set of Funk-Hecke coefficients.
+
+    Attributes
+    ----------
+    lam_spectral : ndarray
+        lambda_n (1 - exp(-k_n^2 a^2)), the short part before truncation.
+    lam_short : ndarray
+        lambda_S,n, the Funk-Hecke coefficients of the truncated short kernel.
+    lam_long : ndarray
+        lambda_L,n = lambda_n - lambda_S,n.
+    n_long : int
+        Largest degree the long part carries.
+    split_scale : float
+        Split scale a.
+    truncation : float
+        Truncation radius r_t.
+    """
+    lam_spectral: NDArray
+    lam_short: NDArray
+    lam_long: NDArray
+    n_long: int
+    split_scale: float
+    truncation: float
+
+
+def taper_wavenumber(spacing: float) -> float:
+    """
+    Taper wavenumber k_T of a chart mesh of spacing h.
+
+    The conformal factor is 2 at the domain center and smaller elsewhere, so
+    the physical spacing 2h at the center is the coarsest in the domain.
+    """
+    return DODECAHEDRAL_TAPER_FRACTION * np.pi / (2.0 * spacing)
+
+
+def target_coefficients(kh: NDArray, pk: NDArray, R_curv: float, k_taper: float) -> NDArray:
+    r"""
+    Funk-Hecke coefficients lambda_n of the displacement potential.
+
+    :math:`\lambda_n = \sqrt{P(k_n)}/k_n^2 \cdot \exp(-(k_n/k_T)^{12})` for
+    n = 0, 1, ... up to the degree where the taper reaches 1e-16, with
+    lambda_0 = 0. The spectrum is interpolated in log-log space and
+    extrapolated as in :func:`generate_delta_k`.
+    """
+    n_max = int(np.ceil(_TAPER_END * k_taper * R_curv))
+    degree = np.arange(n_max + 1)
+    k = np.sqrt(degree * (degree + 2.0)) / R_curv
+    spline = CubicSpline(np.log(kh), np.log(pk), extrapolate=True)
+    lam = np.zeros(n_max + 1)
+    lam[1:] = (np.exp(0.5 * spline(np.log(k[1:]))) / k[1:]**2
+               * np.exp(-(k[1:] / k_taper)**_TAPER_POWER))
+    return lam
+
+
+def _smooth_step(t: NDArray) -> NDArray:
+    """Smooth (C-infinity) step, 0 for t <= 0 and 1 for t >= 1."""
+    t = np.clip(t, 0.0, 1.0)
+    rise = np.where(t > 0.0, np.exp(-1.0 / np.where(t > 0.0, t, 1.0)), 0.0)
+    fall = np.where(t < 1.0, np.exp(-1.0 / np.where(t < 1.0, 1.0 - t, 1.0)), 0.0)
+    return rise / (rise + fall)
+
+
+def split_coefficients(lam: NDArray, R_curv: float, k_resolved: float,
+                       oversample: int = 1) -> ShortSplit:
+    r"""
+    Ewald split of lambda_n into a truncated short part and a long part.
+
+    The short part has the spectral coefficients
+    :math:`\lambda_n (1 - e^{-k_n^2 a^2})`. Its real-space kernel is
+    multiplied by a C-infinity step falling from 1 at r_t/2 to 0 at r_t, and
+    :math:`\lambda_{S,n}` are the Funk-Hecke coefficients of that truncated
+    kernel. The long part is :math:`\lambda_n - \lambda_{S,n}`, so the two
+    parts driven by the same noise add up to lambda exactly.
+
+    ``n_long`` is the largest invariant degree with
+    :math:`|\lambda_{L,n}| \geq` ``DODECAHEDRAL_LONG_TOLERANCE`` :math:`\lambda_n` among
+    those that carry displacement: :math:`k_n \leq` ``k_resolved`` (above it
+    the target is tapered away), and a displacement amplitude
+    :math:`\lambda_n k_n` of at least ``DODECAHEDRAL_LONG_TOLERANCE`` of the largest.
+    ``oversample`` refines the quadrature grid of the kernel table.
+    """
+    lam = np.asarray(lam, dtype=np.float64)
+    degree = np.arange(len(lam))
+    k = np.sqrt(degree * (degree + 2.0)) / R_curv
+    split_scale = DODECAHEDRAL_SPLIT_SCALE_PER_R * R_curv
+    truncation = DODECAHEDRAL_TRUNCATION_PER_SPLIT * split_scale
+    lam_spectral = lam * (1.0 - np.exp(-(k * split_scale)**2))
+
+    chi_t = truncation / R_curv
+    periods = 2.0 * len(lam) * chi_t / (2.0 * np.pi)
+    n_chi = max(4001, int(np.ceil(_POINTS_PER_PERIOD * periods)) + 1) * oversample
+    chi = np.linspace(0.0, chi_t, n_chi)
+    kernel = _truncated_kernel(lam_spectral, chi, R_curv, truncation)
+    lam_short = funk_hecke(kernel, chi, degree, R_curv)
+    lam_long = lam - lam_short
+
+    amplitude = lam * k
+    checked = degree[(degree > 0) & (k <= k_resolved)
+                     & (amplitude >= DODECAHEDRAL_LONG_TOLERANCE * amplitude.max())]
+    checked = checked[[invariant_multiplicity(int(n)) > 0 for n in checked]]
+    above = checked[np.abs(lam_long[checked]) >= DODECAHEDRAL_LONG_TOLERANCE * lam[checked]]
+    n_long = int(above.max()) if len(above) else 0
+    return ShortSplit(lam_spectral, lam_short, lam_long, n_long, split_scale, truncation)
+
+
+def _truncated_kernel(lam_spectral: NDArray, chi: NDArray, R_curv: float,
+                      truncation: float) -> NDArray:
+    """Kernel of lam_spectral times the smooth step falling from r_t/2 to r_t."""
+    r = R_curv * np.asarray(chi)
+    return (zonal_kernel(lam_spectral, chi, R_curv)
+            * _smooth_step((truncation - r) / (0.5 * truncation)))
+
+
+def node_positions(nodes: NDArray, n: int, spacing: float) -> NDArray:
+    """Chart positions ((i, j, k) + 1/2 - n/2) h of mesh nodes given by flat index."""
+    index = np.stack(np.unravel_index(nodes, (n, n, n)), axis=-1)
+    return (index + (0.5 - n / 2)) * spacing
+
+
+def domain_nodes(n: int, spacing: float, R_curv: float) -> NDArray:
+    """
+    Flat indices, in increasing order, of the mesh nodes inside the domain.
+
+    Only nodes in the domain's bounding cube are tested, one x-plane at a
+    time.
+    """
+    coord = (np.arange(n) + (0.5 - n / 2)) * spacing
+    span = np.flatnonzero(np.abs(coord) <= geometry.chart_half_width(R_curv) + spacing)
+    y, z = np.meshgrid(coord[span], coord[span], indexing='ij')
+    plane = (span[:, None] * n + span[None, :]).ravel()
+    found = []
+    for i in span:
+        x = np.stack([np.full(y.size, coord[i]), y.ravel(), z.ravel()], axis=1)
+        inside = geometry.in_dodecahedral_domain(geometry.inverse_stereo(x, R_curv))
+        found.append(i * n * n + plane[inside])
+    return np.concatenate(found)
+
+
+def node_noise(nodes: NDArray, n: int, spacing: float, R_curv: float, seed: int) -> NDArray:
+    r"""
+    White noise of unit intensity per physical volume at the domain nodes.
+
+    Node c carries a Gaussian of variance :math:`\Omega(x_c)^3 h^3`, its
+    physical cell volume. The standard normal at node (i, j, k) comes from
+    Philox4x64-10 with key (seed, 0) and counter
+    (i - n/2, j - n/2, k - n/2, 1): the signed node indices about the domain
+    center, stored as uint64 two's complement. Counter word 3 = 1 keeps these
+    draws apart from the Fourier modes of :func:`white_noise`.
+    """
+    key = np.array((np.uint64(seed), np.uint64(0)), dtype=np.uint64)
+    noise = np.empty(len(nodes))
+    for start in range(0, len(nodes), _NODES_PER_BATCH):
+        block = nodes[start:start + _NODES_PER_BATCH]
+        counters = np.empty((len(block), 4), dtype=np.uint64)
+        index = np.stack(np.unravel_index(block, (n, n, n)), axis=-1) - n // 2
+        counters[:, :3] = index.astype(np.int64).astype(np.uint64)
+        counters[:, 3] = 1
+        volume = geometry.conformal_factor(node_positions(block, n, spacing), R_curv)**3 * spacing**3
+        noise[start:start + len(block)] = (
+            np.sqrt(2.0) * philox_complex_gaussian(counters, key).real * np.sqrt(volume))
+    return noise

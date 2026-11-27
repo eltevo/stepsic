@@ -281,8 +281,8 @@ class CosmoData:
             Dictionary containing the cosmological parameters.
         """
         if params['GEOMETRY'] == 'dodecahedral':
-            # the dodecahedral particle load is generated centred on the domain centre;
-            # a Center-of-Interest shift would break the quaternion mapping
+            # The chart is centered on the domain center e0, which the
+            # quaternions assume; COI does not apply.
             return
         log.info('Centering the particles around the Center-of-Interest...')
         # move the particles to the center of the box

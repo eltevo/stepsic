@@ -51,7 +51,7 @@ from stepsic.particles import (
     create_dodecahedral_random_particles,
     create_shell_particles,
 )
-from stepsic.lpt import log_lpt, lpt1, lpt2
+from stepsic.lpt import dodecahedral_lpt1, dodecahedral_mesh, log_lpt, lpt1, lpt2
 from stepsic import geometry
 from stepsic.parameters import CosmoParameters
 from stepsic.multiresolution import create_nres_mass_map, density_samples, multiresolution_lpt
@@ -194,6 +194,8 @@ def main():
             nres_tab, mass_tab = create_nres_mass_map(
                 params['NMESHSAMPLES'], ic_orig.mass_list, ic_orig.M_box, params['LBOX'])
             hierarchy = [cubic_voxels(res, params['LBOX']) for res in nres_tab]
+        elif params['GEOMETRY'] == 'dodecahedral':
+            hierarchy = [dodecahedral_mesh(float(np.asarray(params['R_CURV'])), params['NMESH'])]
         else:
             hierarchy = [cubic_voxels(params['NMESH'], params['LBOX'])]
 
@@ -206,8 +208,12 @@ def main():
                 w0=params['W0'], wa=params['WA'], nonlinear=False)
             # From half the box fundamental mode to 4x the Nyquist frequency
             # of the finest mesh, beyond its corner mode sqrt(3) pi / dk, so
-            # no mesh mode falls outside the tabulated range.
-            kmin = np.pi / np.max(params['LBOX'])
+            # no mesh mode falls outside the tabulated range. On S^3 the
+            # lowest mode is k_1 = sqrt(3) / R_CURV.
+            if params['GEOMETRY'] == 'dodecahedral':
+                kmin = np.sqrt(3.0) / (2.0 * float(np.asarray(params['R_CURV'])))
+            else:
+                kmin = np.pi / np.max(params['LBOX'])
             kmax = 4 * np.pi / hierarchy[-1][1]
             log.info(f'Tabulating the CAMB spectrum for k = {kmin:.4e} - {kmax:.4e} h/Mpc')
             kh, pk, pk3 = cosmo_camb.get_spectrum(
@@ -256,6 +262,16 @@ def main():
                     paired=params['PAIRED'], fixed=params['FIXED'],
                     shell_factors=shell_factors, dtype=params['DTYPE'])
 
+        elif params['GEOMETRY'] == 'dodecahedral':
+            xpert, vpert = dodecahedral_lpt1(
+                ic_orig.pos, kh, pk, float(np.asarray(params['R_CURV'])),
+                params['NMESH'], params['SEED'], g1=g1, aHf1=aHf1,
+                paired=params['PAIRED'], method=params['INTERPOLATION'],
+                compensate=params['COMPENSATE'], dtype=params['DTYPE'])
+            log_lpt(x=ic_orig.pos, xpert=xpert, vpert=vpert, title='1LPT')
+            ic.pos = xpert
+            ic.vel = vpert
+            del ic_orig
         else:
             # If the number of mesh points is specified, the script will
             # generate a single IC with a grid of the specified resolution.
