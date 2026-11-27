@@ -60,6 +60,7 @@ from stepsic.lpt import (
     lpt2,
 )
 from stepsic import geometry
+from stepsic.config import NUMERICS
 from stepsic.parameters import CosmoParameters
 from stepsic.multiresolution import create_nres_mass_map, density_samples, multiresolution_lpt
 from stepsic.units import UNIT_L
@@ -83,7 +84,7 @@ def finalize_dodecahedral_ic(ic, params):
     R = float(np.asarray(params['R_CURV']))
     # Map the particles block by block, so only one block of float64
     # temporaries is alive next to the quaternion array.
-    chunk = geometry._QUATERNIONS_PER_CHUNK
+    chunk = NUMERICS['memory']['quaternions_per_chunk']
     quat = np.empty((ic.N_part, 4))
     inside = np.empty(ic.N_part, dtype=bool)
     for start in range(0, ic.N_part, chunk):

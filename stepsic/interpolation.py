@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from stepsic._typing import BoolVec3, FloatVec3, IntVec3, RealField
+from stepsic.config import NUMERICS
 from stepsic.field import fourier_vectors
 
 
@@ -279,9 +280,6 @@ class FieldInterpolator:
     >>> values = interp(field, particle_positions)
     """
 
-    # Number of particle coordinates and interpolation weights processed together.
-    _PARTICLES_PER_CHUNK = 1_000_000
-
     def __init__(
         self, 
         kernel: str | InterpolationKernel,
@@ -339,8 +337,9 @@ class FieldInterpolator:
         if any(field.shape != grid_shape for field in fields):
             raise ValueError(f'field components must have shape {grid_shape}')
 
-        for start in range(0, x.shape[0], self._PARTICLES_PER_CHUNK):
-            stop = min(start + self._PARTICLES_PER_CHUNK, x.shape[0])
+        per_chunk = NUMERICS['memory']['particles_per_chunk']
+        for start in range(0, x.shape[0], per_chunk):
+            stop = min(start + per_chunk, x.shape[0])
             sl = slice(start, stop)
             result = np.zeros((stop - start, len(fields)), dtype=self.dtype)
             self._eval_component_chunk(fields, x[sl], result)

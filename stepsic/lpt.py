@@ -27,6 +27,7 @@ from scipy.interpolate import CubicSpline
 
 from stepsic import geometry
 from stepsic._typing import ComplexField, IntVec3, RealField
+from stepsic.config import NUMERICS
 from stepsic.field import (
     _x_slabs,
     domain_nodes,
@@ -51,9 +52,6 @@ from stepsic.interpolation import (
 )
 
 log = logging.getLogger(__name__)
-
-# Number of particle rows used per displacement and velocity statistics batch.
-_STATISTICS_PARTICLES_PER_CHUNK = 1_000_000
 
 
 def _poisson_solve(
@@ -135,8 +133,9 @@ def log_lpt(
     xsum = np.zeros(3, dtype=np.float64)
     vmax = np.zeros(3, dtype=np.float64)
     vsum = np.zeros(3, dtype=np.float64)
-    for start in range(0, x.shape[0], _STATISTICS_PARTICLES_PER_CHUNK):
-        stop = min(start + _STATISTICS_PARTICLES_PER_CHUNK, x.shape[0])
+    per_chunk = NUMERICS['memory']['particles_per_chunk']
+    for start in range(0, x.shape[0], per_chunk):
+        stop = min(start + per_chunk, x.shape[0])
         for axis in range(3):
             values = np.subtract(xpert[start:stop, axis], x[start:stop, axis])
             np.abs(values, out=values)
@@ -395,14 +394,8 @@ def lpt2(
 # The dodecahedral potential is node values convolved with a zonal kernel on
 # S^3/I*: a short part on a cubic chart mesh and a long part on the invariant
 # harmonics. stepsic/field.py holds the mesh, the images, the noise, the
-# kernel split and tables, and the harmonics.
-
-# Mass-assignment kernel for the I* images of the node values, which fall
-# between mesh nodes.
-_IMAGE_DEPOSIT = 'tsc'
-
-# Oversampling of the Euler grid of the invariant harmonics.
-_EULER_OVERSAMPLE = 4
+# kernel split and tables, and the harmonics. The settings are [dodecahedral]
+# in stepsic/config/numerics.toml.
 
 
 def _lagrange(nodes: NDArray, s: NDArray) -> tuple[NDArray, NDArray]:
@@ -426,7 +419,7 @@ def _lagrange(nodes: NDArray, s: NDArray) -> tuple[NDArray, NDArray]:
 
 def _deposit(grids: NDArray, x: NDArray, values: NDArray, grid: GridGeometry) -> None:
     """Add values (m, p) at chart positions x to the flat grids (p, n^3)."""
-    kernel = KERNELS[_IMAGE_DEPOSIT]()
+    kernel = KERNELS[NUMERICS['dodecahedral']['image_deposit']]()
     n = int(grid.nvox[0])
     g = grid.pos_to_grid(x) + kernel.floor_shift
     base = np.floor(g).astype(np.int64)
@@ -450,7 +443,7 @@ def _source_transforms(nodes: NDArray, values: NDArray, n: int, spacing: float,
     Fourier transforms S_j of the node values weighted by l_j(s), with their images.
 
     The values sit on mesh nodes and enter as point sources. Their images fall
-    between nodes; they are deposited with ``_IMAGE_DEPOSIT`` and the
+    between nodes; they are deposited with ``image_deposit`` and the
     window of that deposit is divided out in Fourier space.
     """
     shape = (n, n, n)
@@ -461,7 +454,9 @@ def _source_transforms(nodes: NDArray, values: NDArray, n: int, spacing: float,
     for x, source in node_images(nodes, n, spacing, R_curv):
         ell = _lagrange(sigma, np.sqrt(geometry.conformal_factor(x, R_curv)))[0]
         _deposit(images, x, (ell * values[source]).T, grid)
-    window = compensation_factors(shape, spacing, box, method=_IMAGE_DEPOSIT, dtype=dtype)
+    window = compensation_factors(
+        shape, spacing, box, method=NUMERICS['dodecahedral']['image_deposit'], dtype=dtype,
+    )
     ell = _lagrange(sigma, np.sqrt(geometry.conformal_factor(
         node_positions(nodes, n, spacing), R_curv)))[0]
     transforms = []
@@ -511,8 +506,8 @@ class DodecahedralPotential:
     The constructor does the costly work once: the short part's source
     transforms on the chart mesh and the long part's coefficients on the
     invariant harmonics. The methods evaluate the potential at any chart
-    points in the domain. The source transforms are three half-complex
-    grids of the chart mesh, so callers drop one potential before building
+    points in the domain. The source transforms are ``factorization_rank``
+    half-complex grids of the chart mesh, so callers drop one potential before building
     the next.
 
     Parameters
@@ -556,7 +551,8 @@ class DodecahedralPotential:
         )
         self.table = kernel_transform(split, R_curv, spacing, self.sigma)
         self.harmonics = InvariantHarmonics(
-            split.n_long, R_curv, oversample=_EULER_OVERSAMPLE,
+            split.n_long, R_curv,
+            oversample=NUMERICS['dodecahedral']['euler_oversample'],
         )
         node_q = geometry.inverse_stereo(
             node_positions(nodes, n, spacing), R_curv,

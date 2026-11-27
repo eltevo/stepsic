@@ -22,6 +22,8 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import root
 
+from stepsic.config import NUMERICS
+
 
 class SphericalBinner(ABC):
     r"""
@@ -359,29 +361,18 @@ def create_binner(params: dict) -> SphericalBinner | CylindricalBinner:
 # StePS/src/pds_group.h, because StePS reads the quaternions and positions
 # that stepsic writes. Functions take quaternions of shape (..., 4).
 
-# Golden ratio
-TAU = (1.0 + np.sqrt(5.0)) / 2.0
+TAU = (1.0 + np.sqrt(5.0)) / 2.0     # golden ratio
+N_ISTAR = 120                        # order of I*
+QUAT_EPS = 1e-9                      # componentwise tolerance for equal quaternions (StePS PDS_QUAT_EPS)
+E0 = np.array([1.0, 0.0, 0.0, 0.0])  # identity, the center of the fundamental domain
 
-N_ISTAR = 120
-
-# Componentwise tolerance for equal quaternions; PDS_QUAT_EPS in StePS.
-QUAT_EPS = 1e-9
-
-E0 = np.array([1.0, 0.0, 0.0, 0.0])
-
-# Quaternions compared with all of I* at once; one block of dot products is
-# (65536, 120) float64, about 63 MB.
-_QUATERNIONS_PER_CHUNK = 65536
-
-# s, s^-1, t, t^-1 with s^3 = t^5 = (st)^2 = -1; PDS_GEN in StePS.
-_GENERATORS = np.array([
-    [0.5, 0.5, 0.5, 0.5],                    # s
-    [0.5, -0.5, -0.5, -0.5],                 # s^-1
-    [TAU / 2.0, 1.0 / (2.0 * TAU), 0.5, 0.0],   # t
-    [TAU / 2.0, -1.0 / (2.0 * TAU), -0.5, 0.0],  # t^-1
+_GENERATORS = np.array([             # s, s^-1, t, t^-1; s^3 = t^5 = (st)^2 = -1 (StePS PDS_GEN)
+    [0.5, 0.5, 0.5, 0.5],
+    [0.5, -0.5, -0.5, -0.5],
+    [TAU / 2.0, 1.0 / (2.0 * TAU), 0.5, 0.0],
+    [TAU / 2.0, -1.0 / (2.0 * TAU), -0.5, 0.0],
 ])
-
-_ISTAR_CACHE: NDArray | None = None
+_ISTAR_CACHE: NDArray | None = None  # I*, built by the first istar() call
 
 
 def quat_mult(p: NDArray, q: NDArray) -> NDArray:
@@ -447,8 +438,9 @@ def in_dodecahedral_domain(q: NDArray, eps: float = QUAT_EPS) -> NDArray:
     rows = q.reshape(-1, 4)
     group = istar()
     inside = np.empty(rows.shape[0], dtype=bool)
-    for start in range(0, rows.shape[0], _QUATERNIONS_PER_CHUNK):
-        block = rows[start:start + _QUATERNIONS_PER_CHUNK]
+    per_chunk = NUMERICS['memory']['quaternions_per_chunk']
+    for start in range(0, rows.shape[0], per_chunk):
+        block = rows[start:start + per_chunk]
         dots = np.tensordot(block, group, axes=([-1], [1]))  # (block, 120)
         inside[start:start + block.shape[0]] = np.all(
             dots <= block[:, 0][:, None] + eps, axis=-1)
@@ -466,8 +458,9 @@ def wrap_dodecahedral(q: NDArray) -> NDArray:
     rows = q.reshape(-1, 4)
     group = istar()
     wrapped = np.empty_like(rows)
-    for start in range(0, rows.shape[0], _QUATERNIONS_PER_CHUNK):
-        block = rows[start:start + _QUATERNIONS_PER_CHUNK]
+    per_chunk = NUMERICS['memory']['quaternions_per_chunk']
+    for start in range(0, rows.shape[0], per_chunk):
+        block = rows[start:start + per_chunk]
         dots = np.tensordot(block, group, axes=([-1], [1]))  # (block, 120)
         best = np.argmax(dots, axis=-1)                      # (block,)
         gconj = quat_conj(group[best])                       # (block, 4)

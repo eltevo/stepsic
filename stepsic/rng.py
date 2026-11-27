@@ -20,8 +20,8 @@ import numpy as np
 
 from stepsic._typing import Seed
 
-_UINT64_MASK = (1 << 64) - 1
-_UINT32_MASK = np.uint64((1 << 32) - 1)
+_UINT64_MASK = (1 << 64) - 1               # wraps Python-int key sums to 64 bits
+_UINT32_MASK = np.uint64((1 << 32) - 1)    # low 32-bit half of a uint64 word
 
 # Philox is counter-based: StePS puts mode coordinates in the counter
 # and uses (seed, 0) as the key to select a reproducible independent

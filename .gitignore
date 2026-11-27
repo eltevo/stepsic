@@ -12,6 +12,7 @@ output/
 # delete config except for template config
 *.toml
 !stepsic/config/cosmology.toml
+!stepsic/config/numerics.toml
 !pyproject.toml
 !Template-config.toml
 

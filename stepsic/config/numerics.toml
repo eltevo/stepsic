@@ -1,0 +1,29 @@
+# Numerical settings of stepsic, loaded as stepsic.config.NUMERICS.
+# [dodecahedral] and [dodecahedral_accuracy] change dodecahedral ICs;
+# [memory] changes only speed and peak memory.
+
+[dodecahedral]
+radius_per_split_scale = 62        # R_CURV / a, Ewald split scale a (50 Mpc at R_CURV = 3100 Mpc)
+truncation_per_split_scale = 10.0  # r_t / a, truncation radius of the short-range kernel
+long_part_tolerance = 1e-3         # long part keeps degrees with |lambda_L| >= this * lambda (1e-4: degree 214 -> 450)
+taper_fraction = 0.9               # taper wavenumber k_T per physical Nyquist wavenumber at the domain center
+taper_power = 12                   # target spectrum tapered by exp(-(k / k_T)^taper_power)
+factorization_rank = 3             # Lagrange nodes in s = sqrt(Omega); the potential holds this many mesh grids
+image_deposit = "tsc"              # mass assignment of the I* images onto the chart mesh
+edge_cells = 2                     # mesh cells beyond the kernel's reach; must cover half the image_deposit stencil
+euler_oversample = 4               # Euler-grid oversampling of the invariant harmonics
+
+[dodecahedral_accuracy]
+points_per_period = 32             # quadrature points per period of the fastest kernel-table integrand
+min_angle_points = 4001            # least quadrature points of the Funk-Hecke kernel table
+min_chord_points = 2001            # least quadrature points of the kernel's Fourier transform
+transform_samples = 16             # samples of the kernel's Fourier transform per pi / (chord of r_t)
+taper_floor = 1e-16                # taper value beyond which no degree is tabulated
+euler_prefilter_error = 1e-7       # B-spline prefilter error at the points; sets the Euler-grid padding
+
+[memory]
+spectral_slab_bytes = 64_000_000   # real x-slab size in spectral loops
+particles_per_chunk = 1_000_000    # particles per interpolation, accumulation and statistics chunk
+quaternions_per_chunk = 65_536     # quaternions compared with all of I* at once ((chunk, 120) float64, 63 MB)
+nodes_per_batch = 262_144          # mesh nodes per batch when drawing noise and making images
+degrees_per_block = 256            # harmonic degrees per block in the kernel sums

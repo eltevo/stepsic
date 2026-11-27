@@ -24,10 +24,8 @@ from colossus.cosmology import cosmology
 
 log = logging.getLogger(__name__)
 
-# Lowest kmax [h/Mpc] for CAMB's transfer functions. sigma_8 integrates P(k)
-# against an 8 Mpc/h top-hat and needs them well past 1 h/Mpc; beyond that,
-# CAMB's sigma_8 still varies by ~2e-4 with kmax, so one fixed value gives
-# every spectrum up to that kmax the same normalization.
+# Lowest CAMB transfer kmax [h/Mpc]: sigma_8 needs it well past 1 h/Mpc and still
+# moves by ~2e-4 with it, so one value gives every spectrum the same normalization.
 SIGMA8_KMAX = 100.0
 
 

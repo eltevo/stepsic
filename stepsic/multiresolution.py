@@ -8,6 +8,7 @@ import numpy as np
 from tabulate import tabulate
 
 from stepsic._typing import FloatVec3, RealField
+from stepsic.config import NUMERICS
 
 from stepsic.field import (
     complementary_shell_factors, cubic_voxels, generate_delta_k, white_noise,
@@ -17,8 +18,6 @@ from stepsic.lpt import lpt1, lpt2, log_lpt
 
 log = logging.getLogger(__name__)
 
-# Number of selected particle rows added to the final arrays per batch.
-_ACCUMULATION_PARTICLES_PER_CHUNK = 1_000_000
 
 
 def _mass_interp_weights(
@@ -284,8 +283,9 @@ def multiresolution_lpt(
         np.subtract(xpert, sample_x, out=xpert)
         np.multiply(xpert, coeff[:, None], out=xpert)
         np.multiply(vpert, coeff[:, None], out=vpert)
-        for start in range(0, indices.size, _ACCUMULATION_PARTICLES_PER_CHUNK):
-            stop = min(start + _ACCUMULATION_PARTICLES_PER_CHUNK, indices.size)
+        per_chunk = NUMERICS['memory']['particles_per_chunk']
+        for start in range(0, indices.size, per_chunk):
+            stop = min(start + per_chunk, indices.size)
             selected = indices[start:stop]
             displacement[selected] += xpert[start:stop]
             velocity[selected] += vpert[start:stop]

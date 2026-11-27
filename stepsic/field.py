@@ -28,19 +28,16 @@ from numpy.typing import NDArray
 from scipy.interpolate import CubicSpline
 
 from stepsic import geometry
+from stepsic.config import NUMERICS
 from stepsic.rng import philox_complex_gaussian
 
 log = logging.getLogger(__name__)
-
-# Target byte size for real-valued x-slabs used in spectral calculations.
-_SPECTRAL_SLAB_BUDGET_BYTES = 64_000_000
-
 
 def _x_slabs(shape, dtype):
     """Yield x-axis slices within the spectral scratch-memory budget."""
     plane_values = int(np.prod(shape[1:], dtype=np.int64))
     plane_bytes = max(1, plane_values * np.dtype(dtype).itemsize)
-    depth = max(1, _SPECTRAL_SLAB_BUDGET_BYTES // plane_bytes)
+    depth = max(1, NUMERICS['memory']['spectral_slab_bytes'] // plane_bytes)
     for start in range(0, int(shape[0]), depth):
         yield slice(start, min(start + depth, int(shape[0])))
 
@@ -535,10 +532,6 @@ def invariant_n_list(n_max: int) -> list[int]:
     return [n for n in range(0, n_max + 1) if invariant_multiplicity(n) > 0]
 
 
-# Degrees per block in the kernel sums, which bounds the (degrees, angles)
-# temporaries.
-_DEGREES_PER_BLOCK = 256
-
 
 def zonal_kernel(coefficients: NDArray, chi: NDArray, R_curv: float) -> NDArray:
     r"""
@@ -561,8 +554,9 @@ def zonal_kernel(coefficients: NDArray, chi: NDArray, R_curv: float) -> NDArray:
     sin_chi = np.sin(chi)
     pole = chi < 1e-12
     out = np.zeros(chi.shape)
-    for start in range(0, len(coefficients), _DEGREES_PER_BLOCK):
-        degree = np.arange(start, min(start + _DEGREES_PER_BLOCK, len(coefficients)))
+    per_block = NUMERICS['memory']['degrees_per_block']
+    for start in range(0, len(coefficients), per_block):
+        degree = np.arange(start, min(start + per_block, len(coefficients)))
         weight = coefficients[degree] * (degree + 1.0)
         out[~pole] += weight @ np.sin(np.outer(degree + 1.0, chi[~pole]))
         out[pole] += np.sum(weight * (degree + 1.0))
@@ -591,16 +585,11 @@ def funk_hecke(kernel: NDArray, chi: NDArray, degrees: NDArray, R_curv: float) -
     weight[-1] *= 0.5
     integrand = kernel * np.sin(chi) * weight
     out = np.empty(len(degrees))
-    for start in range(0, len(degrees), _DEGREES_PER_BLOCK):
-        block = slice(start, start + _DEGREES_PER_BLOCK)
+    per_block = NUMERICS['memory']['degrees_per_block']
+    for start in range(0, len(degrees), per_block):
+        block = slice(start, start + per_block)
         out[block] = np.sin(np.outer(degrees[block] + 1.0, chi)) @ integrand
     return 4.0 * np.pi * R_curv**3 / (degrees + 1.0) * out
-
-
-# Euler-grid nodes in beta beyond the outermost points. The truncated
-# B-spline prefilter's error falls by 0.268 per node, so it is below 1e-7
-# where the points sit.
-_BETA_PAD = 13
 
 
 def angular_momentum(j: int) -> tuple[NDArray, NDArray, NDArray]:
@@ -712,7 +701,7 @@ class InvariantHarmonics:
     transpose of :meth:`synthesis`.
     """
 
-    def __init__(self, n_max: int, R_curv: float, oversample: int = 3):
+    def __init__(self, n_max: int, R_curv: float, oversample: int):
         self.R_curv = R_curv
         self.degrees = [n for n in invariant_n_list(n_max)]
         self.J = max(self.degrees) // 2
@@ -722,8 +711,12 @@ class InvariantHarmonics:
         self.M = scipy.fft.next_fast_len(oversample * (2 * self.J + 1))
         self.step = 2.0 * np.pi / self.M
         half = 2.0 * geometry.vertex_angle()
-        n_beta = int(np.ceil(2 * half / self.step)) + 2 * _BETA_PAD + 1
-        self.beta0 = 0.5 * np.pi - half - _BETA_PAD * self.step
+        # Euler-grid nodes in beta beyond the outermost points: the truncated
+        # B-spline prefilter's error falls by 2 - sqrt(3) per node.
+        error = NUMERICS['dodecahedral_accuracy']['euler_prefilter_error']
+        pad = int(np.ceil(np.log(error) / np.log(2.0 - np.sqrt(3.0))))
+        n_beta = int(np.ceil(2 * half / self.step)) + 2 * pad + 1
+        self.beta0 = 0.5 * np.pi - half - pad * self.step
         self.betas = self.beta0 + self.step * np.arange(n_beta)
         k = np.arange(-self.J, self.J + 1)
         self.phase = np.exp(-1j * np.outer(self.betas, k))                # (n_beta, 2J+1)
@@ -852,32 +845,8 @@ class InvariantHarmonics:
 # with the same noise driving a short part convolved on a chart mesh
 # (stepsic/lpt.py) and a long part on the invariant harmonics. Lengths are
 # in the internal units of the run, like R_curv and the tabulated spectrum.
-
-# Split scale a of the Ewald split, per R_CURV (50 Mpc at R_CURV = 3100 Mpc).
-DODECAHEDRAL_SPLIT_SCALE_PER_R = 1.0 / 62.0
-
-# Truncation radius r_t of the short-range kernel, per split scale.
-DODECAHEDRAL_TRUNCATION_PER_SPLIT = 10.0
-
-# The long part carries every invariant degree where |lambda_L| is at least
-# this fraction of lambda, among the degrees whose displacement amplitude
-# lambda k is at least this fraction of the largest.
-DODECAHEDRAL_LONG_TOLERANCE = 1e-3
-
-# The target spectrum is tapered by exp(-(k/k_T)^12), with k_T this fraction
-# of the physical Nyquist wavenumber of the chart mesh at the domain center.
-DODECAHEDRAL_TAPER_FRACTION = 0.9
-
-_TAPER_POWER = 12
-
-# The taper reaches 1e-16 at 1.35 k_T; no degree above that is tabulated.
-_TAPER_END = 1.35
-
-# Quadrature points per period of the fastest integrand on the kernel table.
-_POINTS_PER_PERIOD = 32
-
-# Mesh nodes per batch when drawing noise and making images.
-_NODES_PER_BATCH = 262_144
+# Their settings are [dodecahedral] and [dodecahedral_accuracy] in
+# stepsic/config/numerics.toml.
 
 
 class ShortSplit(NamedTuple):
@@ -914,25 +883,28 @@ def taper_wavenumber(spacing: float) -> float:
     The conformal factor is 2 at the domain center and smaller elsewhere, so
     the physical spacing 2h at the center is the coarsest in the domain.
     """
-    return DODECAHEDRAL_TAPER_FRACTION * np.pi / (2.0 * spacing)
+    return NUMERICS['dodecahedral']['taper_fraction'] * np.pi / (2.0 * spacing)
 
 
 def target_coefficients(kh: NDArray, pk: NDArray, R_curv: float, k_taper: float) -> NDArray:
     r"""
     Funk-Hecke coefficients lambda_n of the displacement potential.
 
-    :math:`\lambda_n = \sqrt{P(k_n)}/k_n^2 \cdot \exp(-(k_n/k_T)^{12})` for
-    n = 0, 1, ... up to the degree where the taper reaches 1e-16, with
-    lambda_0 = 0. The spectrum is interpolated in log-log space and
-    extrapolated as in :func:`generate_delta_k`.
+    :math:`\lambda_n = \sqrt{P(k_n)}/k_n^2 \cdot \exp(-(k_n/k_T)^p)` for
+    n = 0, 1, ... up to the degree where the taper reaches ``taper_floor``,
+    with lambda_0 = 0; p is ``taper_power``. The spectrum is interpolated in
+    log-log space and extrapolated as in :func:`generate_delta_k`.
     """
-    n_max = int(np.ceil(_TAPER_END * k_taper * R_curv))
+    power = NUMERICS['dodecahedral']['taper_power']
+    floor = NUMERICS['dodecahedral_accuracy']['taper_floor']
+    taper_end = (-np.log(floor))**(1.0 / power)
+    n_max = int(np.ceil(taper_end * k_taper * R_curv))
     degree = np.arange(n_max + 1)
     k = np.sqrt(degree * (degree + 2.0)) / R_curv
     spline = CubicSpline(np.log(kh), np.log(pk), extrapolate=True)
     lam = np.zeros(n_max + 1)
     lam[1:] = (np.exp(0.5 * spline(np.log(k[1:]))) / k[1:]**2
-               * np.exp(-(k[1:] / k_taper)**_TAPER_POWER))
+               * np.exp(-(k[1:] / k_taper)**power))
     return lam
 
 
@@ -957,22 +929,26 @@ def split_coefficients(lam: NDArray, R_curv: float, k_resolved: float,
     parts driven by the same noise add up to lambda exactly.
 
     ``n_long`` is the largest invariant degree with
-    :math:`|\lambda_{L,n}| \geq` ``DODECAHEDRAL_LONG_TOLERANCE`` :math:`\lambda_n` among
+    :math:`|\lambda_{L,n}| \geq` ``long_part_tolerance`` :math:`\lambda_n` among
     those that carry displacement: :math:`k_n \leq` ``k_resolved`` (above it
     the target is tapered away), and a displacement amplitude
-    :math:`\lambda_n k_n` of at least ``DODECAHEDRAL_LONG_TOLERANCE`` of the largest.
+    :math:`\lambda_n k_n` of at least ``long_part_tolerance`` of the largest.
     ``oversample`` refines the quadrature grid of the kernel table.
     """
     lam = np.asarray(lam, dtype=np.float64)
     degree = np.arange(len(lam))
     k = np.sqrt(degree * (degree + 2.0)) / R_curv
-    split_scale = DODECAHEDRAL_SPLIT_SCALE_PER_R * R_curv
-    truncation = DODECAHEDRAL_TRUNCATION_PER_SPLIT * split_scale
+    settings = NUMERICS['dodecahedral']
+    tolerance = settings['long_part_tolerance']
+    split_scale = (1.0 / settings['radius_per_split_scale']) * R_curv
+    truncation = settings['truncation_per_split_scale'] * split_scale
     lam_spectral = lam * (1.0 - np.exp(-(k * split_scale)**2))
 
     chi_t = truncation / R_curv
     periods = 2.0 * len(lam) * chi_t / (2.0 * np.pi)
-    n_chi = max(4001, int(np.ceil(_POINTS_PER_PERIOD * periods)) + 1) * oversample
+    accuracy = NUMERICS['dodecahedral_accuracy']
+    n_chi = max(accuracy['min_angle_points'],
+                int(np.ceil(accuracy['points_per_period'] * periods)) + 1) * oversample
     chi = np.linspace(0.0, chi_t, n_chi)
     kernel = _truncated_kernel(lam_spectral, chi, R_curv, truncation)
     lam_short = funk_hecke(kernel, chi, degree, R_curv)
@@ -980,9 +956,9 @@ def split_coefficients(lam: NDArray, R_curv: float, k_resolved: float,
 
     amplitude = lam * k
     checked = degree[(degree > 0) & (k <= k_resolved)
-                     & (amplitude >= DODECAHEDRAL_LONG_TOLERANCE * amplitude.max())]
+                     & (amplitude >= tolerance * amplitude.max())]
     checked = checked[[invariant_multiplicity(int(n)) > 0 for n in checked]]
-    above = checked[np.abs(lam_long[checked]) >= DODECAHEDRAL_LONG_TOLERANCE * lam[checked]]
+    above = checked[np.abs(lam_long[checked]) >= tolerance * lam[checked]]
     n_long = int(above.max()) if len(above) else 0
     return ShortSplit(lam_spectral, lam_short, lam_long, n_long, split_scale, truncation)
 
@@ -1033,8 +1009,9 @@ def node_noise(nodes: NDArray, n: int, spacing: float, R_curv: float, seed: int)
     """
     key = np.array((np.uint64(seed), np.uint64(0)), dtype=np.uint64)
     noise = np.empty(len(nodes))
-    for start in range(0, len(nodes), _NODES_PER_BATCH):
-        block = nodes[start:start + _NODES_PER_BATCH]
+    per_batch = NUMERICS['memory']['nodes_per_batch']
+    for start in range(0, len(nodes), per_batch):
+        block = nodes[start:start + per_batch]
         counters = np.empty((len(block), 4), dtype=np.uint64)
         index = np.stack(np.unravel_index(block, (n, n, n)), axis=-1) - n // 2
         counters[:, :3] = index.astype(np.int64).astype(np.uint64)
@@ -1052,16 +1029,6 @@ def node_noise(nodes: NDArray, n: int, spacing: float, R_curv: float, seed: int)
 # images of the domain nodes, the scale nodes of the kernel's factorization
 # and the kernel's Fourier transform are set here.
 
-# Rank of the factorization of the chart kernel in s = sqrt(Omega).
-_RANK = 3
-
-# Cells between the farthest source the kernel reaches and the edge of the
-# chart mesh, for the stencil of the image deposit.
-_EDGE_CELLS = 2
-
-# Samples of the kernel's Fourier transform per pi / (chord of r_t).
-_TRANSFORM_SAMPLES = 16
-
 
 def dodecahedral_mesh(R_curv: float, nmesh: int) -> tuple[int, float]:
     r"""
@@ -1073,38 +1040,44 @@ def dodecahedral_mesh(R_curv: float, nmesh: int) -> tuple[int, float]:
     is beyond the edge midpoint on that axis, at
     :math:`E = R \tan((\chi^* + r_t/R)/2)`, where :math:`\chi^*` is the angle
     of the midpoint. The cube spans [-L/2, L/2] with L/2 at least E plus
-    ``_EDGE_CELLS`` cells. It therefore holds every source the kernel reaches
+    ``edge_cells`` cells. It therefore holds every source the kernel reaches
     from the domain, and no periodic copy of a source reaches the domain. The
     cell count is even and FFT-friendly.
     """
     half_width = geometry.chart_half_width(R_curv)
     spacing = 2.0 * half_width / nmesh
     n = scipy.fft.next_fast_len(
-        int(np.ceil(2.0 * (_axis_reach(R_curv) / spacing + _EDGE_CELLS))), real=True)
+        int(np.ceil(2.0 * (_axis_reach(R_curv) / spacing
+                           + NUMERICS['dodecahedral']['edge_cells']))), real=True)
     while n % 2:
         n = scipy.fft.next_fast_len(n + 1, real=True)
     return n, spacing
 
 
+def _truncation_angle() -> float:
+    """Geodesic angle r_t / R of the short kernel's truncation radius."""
+    settings = NUMERICS['dodecahedral']
+    return settings['truncation_per_split_scale'] * (1.0 / settings['radius_per_split_scale'])
+
+
 def _axis_reach(R_curv: float) -> float:
     """Largest chart coordinate within geodesic distance r_t of the domain."""
     chi_star = 2.0 * np.arctan(geometry.chart_half_width(R_curv) / R_curv)
-    chi_t = DODECAHEDRAL_TRUNCATION_PER_SPLIT * DODECAHEDRAL_SPLIT_SCALE_PER_R
-    return R_curv * np.tan(0.5 * (chi_star + chi_t))
+    return R_curv * np.tan(0.5 * (chi_star + _truncation_angle()))
 
 
 def _radial_reach(R_curv: float) -> float:
     """Largest chart radius within geodesic distance r_t of the domain."""
-    chi_t = DODECAHEDRAL_TRUNCATION_PER_SPLIT * DODECAHEDRAL_SPLIT_SCALE_PER_R
-    return R_curv * np.tan(0.5 * (geometry.vertex_angle() + chi_t))
+    return R_curv * np.tan(0.5 * (geometry.vertex_angle() + _truncation_angle()))
 
 
 def scale_nodes(R_curv: float) -> NDArray:
     """Chebyshev nodes in s = sqrt(Omega) from the radial reach to the center."""
     lo = np.sqrt(geometry.conformal_factor(np.array([_radial_reach(R_curv), 0.0, 0.0]), R_curv))
     hi = np.sqrt(2.0)
-    order = np.arange(_RANK)
-    return 0.5 * (lo + hi) + 0.5 * (hi - lo) * np.cos((2 * order + 1) * np.pi / (2 * _RANK))
+    rank = NUMERICS['dodecahedral']['factorization_rank']
+    order = np.arange(rank)
+    return 0.5 * (lo + hi) + 0.5 * (hi - lo) * np.cos((2 * order + 1) * np.pi / (2 * rank))
 
 
 def node_images(nodes: NDArray, n: int, spacing: float, R_curv: float):
@@ -1120,9 +1093,10 @@ def node_images(nodes: NDArray, n: int, spacing: float, R_curv: float):
     degrees. The next elements are 60 degrees away.
     """
     radial, axial = _radial_reach(R_curv), _axis_reach(R_curv)
+    per_batch = NUMERICS['memory']['nodes_per_batch']
     for g in geometry.istar_neighbors():
-        for start in range(0, len(nodes), _NODES_PER_BATCH):
-            block = nodes[start:start + _NODES_PER_BATCH]
+        for start in range(0, len(nodes), per_batch):
+            block = nodes[start:start + per_batch]
             q = geometry.inverse_stereo(node_positions(block, n, spacing), R_curv)
             x = geometry.stereo_project(geometry.quat_mult(g, q), R_curv)
             keep = (np.einsum('ij,ij->i', x, x) <= radial**2) & np.all(np.abs(x) <= axial, axis=1)
@@ -1145,16 +1119,20 @@ def kernel_transform(split: ShortSplit, R_curv: float, spacing: float,
     chord_t = 2.0 * R_curv * np.sin(split.truncation / (2.0 * R_curv))
     kappa_max = np.sqrt(3.0) * np.pi / spacing / np.min(sigma)**2
     band = len(split.lam_spectral) / R_curv
-    n_u = max(2001, int(np.ceil(_POINTS_PER_PERIOD * (kappa_max + band) * chord_t / (2.0 * np.pi))) + 1)
+    accuracy = NUMERICS['dodecahedral_accuracy']
+    n_u = max(accuracy['min_chord_points'], int(np.ceil(
+        accuracy['points_per_period'] * (kappa_max + band) * chord_t / (2.0 * np.pi))) + 1)
     u = np.linspace(0.0, chord_t, n_u)
     f = _truncated_kernel(split.lam_spectral, 2.0 * np.arcsin(u / (2.0 * R_curv)), R_curv,
                           split.truncation)
     weight = np.full(n_u, u[1] - u[0])
     weight[[0, -1]] *= 0.5
     integrand = 4.0 * np.pi * f * u**2 * weight
-    kappa = np.linspace(0.0, kappa_max, int(np.ceil(_TRANSFORM_SAMPLES * kappa_max * chord_t / np.pi)) + 2)
+    samples = accuracy['transform_samples']
+    kappa = np.linspace(0.0, kappa_max, int(np.ceil(samples * kappa_max * chord_t / np.pi)) + 2)
     transform = np.empty(len(kappa))
-    for start in range(0, len(kappa), _DEGREES_PER_BLOCK):
-        block = slice(start, start + _DEGREES_PER_BLOCK)
+    per_block = NUMERICS['memory']['degrees_per_block']
+    for start in range(0, len(kappa), per_block):
+        block = slice(start, start + per_block)
         transform[block] = np.sinc(np.outer(kappa[block], u) / np.pi) @ integrand
     return CubicSpline(kappa, transform)
