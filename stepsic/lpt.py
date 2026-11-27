@@ -28,18 +28,16 @@ from scipy.interpolate import CubicSpline
 from stepsic import geometry
 from stepsic._typing import ComplexField, IntVec3, RealField
 from stepsic.field import (
-    _DEGREES_PER_BLOCK,
-    _NODES_PER_BATCH,
-    _POINTS_PER_PERIOD,
-    _truncated_kernel,
     _x_slabs,
-    DODECAHEDRAL_SPLIT_SCALE_PER_R,
-    DODECAHEDRAL_TRUNCATION_PER_SPLIT,
     domain_nodes,
+    dodecahedral_mesh,
     fourier_vectors,
     InvariantHarmonics,
+    kernel_transform,
+    node_images,
     node_noise,
     node_positions,
+    scale_nodes,
     ShortSplit,
     split_coefficients,
     taper_wavenumber,
@@ -392,72 +390,19 @@ def lpt2(
         del displacement1, displacement2
     return xpert, vpert
 
-# --- Dodecahedral displacement field: chart convolution and LPT -------------
+# --- Dodecahedral potential and LPT ------------------------------------------
 #
-# The short part of the dodecahedral potential is convolved on a cubic mesh
-# in the chart and the long part synthesized on the invariant harmonics;
-# stepsic/field.py holds the spectral budget, the noise and the harmonics.
+# The dodecahedral potential is node values convolved with a zonal kernel on
+# S^3/I*: a short part on a cubic chart mesh and a long part on the invariant
+# harmonics. stepsic/field.py holds the mesh, the images, the noise, the
+# kernel split and tables, and the harmonics.
 
-# Rank of the factorization of the chart kernel in s = sqrt(Omega).
-_RANK = 3
-
-# Mass-assignment kernel for the noise's I* images, which fall between mesh
-# nodes.
+# Mass-assignment kernel for the I* images of the node values, which fall
+# between mesh nodes.
 _IMAGE_DEPOSIT = 'tsc'
-
-# Cells between the farthest source the kernel reaches and the edge of the
-# chart mesh, for the stencil of the image deposit.
-_EDGE_CELLS = 2
-
-# Samples of the kernel's Fourier transform per pi / (chord of r_t).
-_TRANSFORM_SAMPLES = 16
 
 # Oversampling of the Euler grid of the invariant harmonics.
 _EULER_OVERSAMPLE = 4
-
-
-def dodecahedral_mesh(R_curv: float, nmesh: int) -> tuple[int, float]:
-    r"""
-    Cells per side and spacing h of the cubic chart mesh of the short part.
-
-    ``nmesh`` cells span the domain's chart width 2w, so h = 2w/nmesh.
-    Geodesic balls are Euclidean balls in the chart. The point within
-    geodesic distance r_t of the domain that lies farthest along a chart axis
-    is beyond the edge midpoint on that axis, at
-    :math:`E = R \tan((\chi^* + r_t/R)/2)`, where :math:`\chi^*` is the angle
-    of the midpoint. The cube spans [-L/2, L/2] with L/2 at least E plus
-    ``_EDGE_CELLS`` cells. It therefore holds every source the kernel reaches
-    from the domain, and no periodic copy of a source reaches the domain. The
-    cell count is even and FFT-friendly.
-    """
-    half_width = geometry.chart_half_width(R_curv)
-    spacing = 2.0 * half_width / nmesh
-    n = scipy.fft.next_fast_len(
-        int(np.ceil(2.0 * (_axis_reach(R_curv) / spacing + _EDGE_CELLS))), real=True)
-    while n % 2:
-        n = scipy.fft.next_fast_len(n + 1, real=True)
-    return n, spacing
-
-
-def _axis_reach(R_curv: float) -> float:
-    """Largest chart coordinate within geodesic distance r_t of the domain."""
-    chi_star = 2.0 * np.arctan(geometry.chart_half_width(R_curv) / R_curv)
-    chi_t = DODECAHEDRAL_TRUNCATION_PER_SPLIT * DODECAHEDRAL_SPLIT_SCALE_PER_R
-    return R_curv * np.tan(0.5 * (chi_star + chi_t))
-
-
-def _radial_reach(R_curv: float) -> float:
-    """Largest chart radius within geodesic distance r_t of the domain."""
-    chi_t = DODECAHEDRAL_TRUNCATION_PER_SPLIT * DODECAHEDRAL_SPLIT_SCALE_PER_R
-    return R_curv * np.tan(0.5 * (geometry.vertex_angle() + chi_t))
-
-
-def _scale_nodes(R_curv: float) -> NDArray:
-    """Chebyshev nodes in s = sqrt(Omega) from the radial reach to the center."""
-    lo = np.sqrt(geometry.conformal_factor(np.array([_radial_reach(R_curv), 0.0, 0.0]), R_curv))
-    hi = np.sqrt(2.0)
-    order = np.arange(_RANK)
-    return 0.5 * (lo + hi) + 0.5 * (hi - lo) * np.cos((2 * order + 1) * np.pi / (2 * _RANK))
 
 
 def _lagrange(nodes: NDArray, s: NDArray) -> tuple[NDArray, NDArray]:
@@ -477,28 +422,6 @@ def _lagrange(nodes: NDArray, s: NDArray) -> tuple[NDArray, NDArray]:
                     term *= (s - nodes[j]) / (nodes[i] - nodes[j])
             slope[i] += term
     return value, slope
-
-
-def _images(nodes: NDArray, n: int, spacing: float, R_curv: float):
-    """
-    Chart positions of the I* images of domain nodes within reach of the domain.
-
-    Yields batches of image positions with the indices of their sources in
-    ``nodes``.
-
-    An image g q lies within the vertex angle chi_v of g, and the kernel
-    reaches chi_v + r_t/R from the domain center, so only elements g within
-    2 chi_v + r_t/R = 53.7 degrees of the identity contribute: the 12 at 36
-    degrees. The next elements are 60 degrees away.
-    """
-    radial, axial = _radial_reach(R_curv), _axis_reach(R_curv)
-    for g in geometry.istar_neighbors():
-        for start in range(0, len(nodes), _NODES_PER_BATCH):
-            block = nodes[start:start + _NODES_PER_BATCH]
-            q = geometry.inverse_stereo(node_positions(block, n, spacing), R_curv)
-            x = geometry.stereo_project(geometry.quat_mult(g, q), R_curv)
-            keep = (np.einsum('ij,ij->i', x, x) <= radial**2) & np.all(np.abs(x) <= axial, axis=1)
-            yield x[keep], start + np.flatnonzero(keep)
 
 
 def _deposit(grids: NDArray, x: NDArray, values: NDArray, grid: GridGeometry) -> None:
@@ -521,12 +444,12 @@ def _deposit(grids: NDArray, x: NDArray, values: NDArray, grid: GridGeometry) ->
                     np.add.at(grids[j], index, w * values[:, j])
 
 
-def _source_transforms(nodes: NDArray, noise: NDArray, n: int, spacing: float,
+def _source_transforms(nodes: NDArray, values: NDArray, n: int, spacing: float,
                        R_curv: float, sigma: NDArray, dtype: np.dtype) -> list[NDArray]:
     r"""
-    Fourier transforms S_j of the noise weighted by l_j(s), with its images.
+    Fourier transforms S_j of the node values weighted by l_j(s), with their images.
 
-    The noise sits on mesh nodes and enters as point values. Its images fall
+    The values sit on mesh nodes and enter as point sources. Their images fall
     between nodes; they are deposited with ``_IMAGE_DEPOSIT`` and the
     window of that deposit is divided out in Fourier space.
     """
@@ -535,9 +458,9 @@ def _source_transforms(nodes: NDArray, noise: NDArray, n: int, spacing: float,
     grid = GridGeometry(nvox=shape, boxsize=box, vox_offset=0.5, origin=-box / 2,
                         periodic=True)
     images = np.zeros((len(sigma), n**3), dtype=dtype)
-    for x, source in _images(nodes, n, spacing, R_curv):
+    for x, source in node_images(nodes, n, spacing, R_curv):
         ell = _lagrange(sigma, np.sqrt(geometry.conformal_factor(x, R_curv)))[0]
-        _deposit(images, x, (ell * noise[source]).T, grid)
+        _deposit(images, x, (ell * values[source]).T, grid)
     window = compensation_factors(shape, spacing, box, method=_IMAGE_DEPOSIT, dtype=dtype)
     ell = _lagrange(sigma, np.sqrt(geometry.conformal_factor(
         node_positions(nodes, n, spacing), R_curv)))[0]
@@ -548,41 +471,10 @@ def _source_transforms(nodes: NDArray, noise: NDArray, n: int, spacing: float,
         image_k *= window[1][None, :, None]
         image_k *= window[2][None, None, :]
         points = np.zeros(n**3, dtype=dtype)
-        points[nodes] = ell[j] * noise
+        points[nodes] = ell[j] * values
         image_k += scipy.fft.rfftn(points.reshape(shape), workers=-1)
         transforms.append(image_k)
     return transforms
-
-
-def _kernel_transform(split: ShortSplit, R_curv: float, spacing: float,
-                      sigma: NDArray) -> CubicSpline:
-    r"""
-    3D Fourier transform of the short kernel as a function of chord length.
-
-    By the chord identity :math:`|Q - Q'| = |x - x'| s(x) s(x')`, the kernel
-    between chart points is f(|x - x'| s s'), with
-    :math:`f(u) = K_S(2R \arcsin(u/2R))`. The transform of
-    :math:`f(c|x|)` is :math:`\hat f(k/c)/c^3`, with
-    :math:`\hat f(\kappa) = 4\pi \int_0^{u_t} f(u) u^2 \,
-    \mathrm{sinc}(\kappa u) \, du`. It is tabulated up to the largest
-    \kappa = |k|/c on the mesh.
-    """
-    chord_t = 2.0 * R_curv * np.sin(split.truncation / (2.0 * R_curv))
-    kappa_max = np.sqrt(3.0) * np.pi / spacing / np.min(sigma)**2
-    band = len(split.lam_spectral) / R_curv
-    n_u = max(2001, int(np.ceil(_POINTS_PER_PERIOD * (kappa_max + band) * chord_t / (2.0 * np.pi))) + 1)
-    u = np.linspace(0.0, chord_t, n_u)
-    f = _truncated_kernel(split.lam_spectral, 2.0 * np.arcsin(u / (2.0 * R_curv)), R_curv,
-                          split.truncation)
-    weight = np.full(n_u, u[1] - u[0])
-    weight[[0, -1]] *= 0.5
-    integrand = 4.0 * np.pi * f * u**2 * weight
-    kappa = np.linspace(0.0, kappa_max, int(np.ceil(_TRANSFORM_SAMPLES * kappa_max * chord_t / np.pi)) + 2)
-    transform = np.empty(len(kappa))
-    for start in range(0, len(kappa), _DEGREES_PER_BLOCK):
-        block = slice(start, start + _DEGREES_PER_BLOCK)
-        transform[block] = np.sinc(np.outer(kappa[block], u) / np.pi) @ integrand
-    return CubicSpline(kappa, transform)
 
 
 def _convolve(transforms: list[NDArray], table: CubicSpline, sigma: NDArray, i: int,
@@ -605,114 +497,184 @@ def _convolve(transforms: list[NDArray], table: CubicSpline, sigma: NDArray, i: 
     return out
 
 
-def short_part(points: NDArray, nodes: NDArray, noise: NDArray, n: int, spacing: float,
-               R_curv: float, split: ShortSplit, *, method: str = 'cic',
-               compensate: bool = False, dtype: np.dtype = np.float64) -> tuple[NDArray, NDArray]:
+class DodecahedralPotential:
     r"""
-    Short-range potential phi_S and its chart gradient at the given chart points.
+    Potential of node sources convolved with a zonal kernel on S^3/I*.
 
-    The geodesic convolution of the noise and its images with K_S is
-    computed on the chart mesh. Through the chord identity the kernel
-    between chart points x and x' is f(|x - x'| s(x) s(x')), and Lagrange
-    interpolation of order ``_RANK`` in s factorizes it:
-    :math:`\phi_S(x) = \sum_i \ell_i(s(x)) \phi_i(x)`, with
-    :math:`\phi_i = \sum_j f(|\cdot| \sigma_i\sigma_j) * (\ell_j(s) W)`.
-    The chart gradient adds :math:`\ell_i'(s) \phi_i \nabla s`. The mesh
-    fields are interpolated to the points with ``method``. ``compensate``
-    divides that interpolation's window out first, for points off the mesh
-    nodes.
+    ``values[c]`` is the source integrated over the physical cell of mesh
+    node ``nodes[c]``, i.e. the source times :math:`\Omega^3 h^3`;
+    :func:`stepsic.field.node_noise` draws white noise in this form. The
+    potential is the geodesic convolution of these values and their I*
+    images with the kernel whose Funk-Hecke coefficients ``split`` divides
+    into a short and a long part.
+
+    The constructor does the costly work once: the short part's source
+    transforms on the chart mesh and the long part's coefficients on the
+    invariant harmonics. The methods evaluate the potential at any chart
+    points in the domain. The source transforms are three half-complex
+    grids of the chart mesh, so callers drop one potential before building
+    the next.
+
+    Parameters
+    ----------
+    nodes : ndarray of int
+        Flat indices of the source nodes on the chart mesh, as from
+        :func:`stepsic.field.domain_nodes`.
+    values : ndarray
+        Source integrated over each node's physical cell.
+    n : int
+        Cells per side of the chart mesh.
+    spacing : float
+        Chart spacing h of the mesh.
+    R_curv : float
+        Curvature radius of S^3, in the units of ``spacing``.
+    split : ShortSplit
+        Ewald split of the kernel's Funk-Hecke coefficients.
+    dtype : np.dtype
+        Precision of the mesh fields.
     """
-    dtype = np.dtype(dtype)
-    shape = (n, n, n)
-    box = n * spacing
-    sigma = _scale_nodes(R_curv)
-    transforms = _source_transforms(nodes, noise, n, spacing, R_curv, sigma, dtype)
-    table = _kernel_transform(split, R_curv, spacing, sigma)
-    wavevectors = fourier_vectors(shape, spacing, hermitian=True, dtype=dtype)
-    factors = (compensation_factors(shape, spacing, box, method=method, dtype=dtype)
-               if compensate else None)
-    multipliers = (None,) + tuple(
-        1j * k for k in (wavevectors[0][:, None, None], wavevectors[1][None, :, None],
-                         wavevectors[2][None, None, :]))
-    phi = np.zeros(len(points))
-    grad = np.zeros((len(points), 3))
-    scratch = np.empty_like(transforms[0])
-    for i in range(len(sigma)):
-        potential = _convolve(transforms, table, sigma, i, wavevectors, spacing, dtype)
-        if factors is not None:
-            potential *= factors[0][:, None, None]
-            potential *= factors[1][None, :, None]
-            potential *= factors[2][None, None, :]
-        for component, multiplier in enumerate(multipliers):
-            if multiplier is None:
-                field = scipy.fft.irfftn(potential, s=shape, workers=-1)
-            else:
-                np.multiply(potential, multiplier, out=scratch)
-                field = scipy.fft.irfftn(scratch, s=shape, workers=-1)
-            for sl, values in _interpolate_field_chunks(
-                points, (field,), box, periodic=True, method=method, vox_offset=0.5,
-                origin=-box / 2, dtype=dtype,
-            ):
-                x = points[sl]
-                s = np.sqrt(geometry.conformal_factor(x, R_curv))
-                ell, slope = _lagrange(sigma, s)
-                value = values[:, 0]
-                if component == 0:
-                    phi[sl] += ell[i] * value
-                    grad_s = -s[:, None]**3 * x / (2.0 * R_curv**2)
-                    grad[sl] += (slope[i] * value)[:, None] * grad_s
+
+    def __init__(
+        self,
+        nodes: NDArray,
+        values: NDArray,
+        n: int,
+        spacing: float,
+        R_curv: float,
+        split: ShortSplit,
+        dtype: np.dtype = np.float64,
+    ):
+        self.nodes = nodes
+        self.n = n
+        self.spacing = spacing
+        self.R_curv = R_curv
+        self.split = split
+        self.dtype = np.dtype(dtype)
+        self.sigma = scale_nodes(R_curv)
+        self.transforms = _source_transforms(
+            nodes, values, n, spacing, R_curv, self.sigma, self.dtype,
+        )
+        self.table = kernel_transform(split, R_curv, spacing, self.sigma)
+        self.harmonics = InvariantHarmonics(
+            split.n_long, R_curv, oversample=_EULER_OVERSAMPLE,
+        )
+        node_q = geometry.inverse_stereo(
+            node_positions(nodes, n, spacing), R_curv,
+        )
+        coefficients = self.harmonics.analysis(node_q, values)
+        self.coefficients = {
+            degree: split.lam_long[degree] * b
+            for degree, b in coefficients.items()
+        }
+
+    def gradient(
+        self,
+        points: NDArray,
+        *,
+        method: str = 'cic',
+        compensate: bool = False,
+    ) -> tuple[NDArray, NDArray]:
+        """
+        Potential phi and its chart gradient at chart points in the domain.
+
+        ``method`` interpolates the short part's mesh fields to the points.
+        ``compensate`` divides that interpolation's window out first, for
+        points off the mesh nodes.
+        """
+        phi_short, grad_short = self._short_gradient(
+            points, method, compensate,
+        )
+        phi_long, grad_long = self._long_gradient(points)
+        return phi_short + phi_long, grad_short + grad_long
+
+    def _short_gradient(
+        self,
+        points: NDArray,
+        method: str,
+        compensate: bool,
+    ) -> tuple[NDArray, NDArray]:
+        r"""
+        Short-range potential phi_S and its chart gradient at chart points.
+
+        Through the chord identity the kernel between chart points x and x'
+        is f(|x - x'| s(x) s(x')), and Lagrange interpolation in s
+        factorizes it: :math:`\phi_S(x) = \sum_i \ell_i(s(x)) \phi_i(x)`,
+        with :math:`\phi_i = \sum_j f(|\cdot| \sigma_i\sigma_j) *
+        (\ell_j(s) W)`. The chart gradient adds
+        :math:`\ell_i'(s) \phi_i \nabla s`.
+        """
+        dtype = self.dtype
+        n, spacing, R_curv, sigma = self.n, self.spacing, self.R_curv, self.sigma
+        shape = (n, n, n)
+        box = n * spacing
+        wavevectors = fourier_vectors(shape, spacing, hermitian=True, dtype=dtype)
+        factors = (compensation_factors(shape, spacing, box, method=method, dtype=dtype)
+                   if compensate else None)
+        multipliers = (None,) + tuple(
+            1j * k for k in (wavevectors[0][:, None, None], wavevectors[1][None, :, None],
+                             wavevectors[2][None, None, :]))
+        phi = np.zeros(len(points))
+        grad = np.zeros((len(points), 3))
+        scratch = np.empty_like(self.transforms[0])
+        for i in range(len(sigma)):
+            potential = _convolve(
+                self.transforms, self.table, sigma, i, wavevectors, spacing, dtype,
+            )
+            if factors is not None:
+                potential *= factors[0][:, None, None]
+                potential *= factors[1][None, :, None]
+                potential *= factors[2][None, None, :]
+            for component, multiplier in enumerate(multipliers):
+                if multiplier is None:
+                    field = scipy.fft.irfftn(potential, s=shape, workers=-1)
                 else:
-                    grad[sl, component - 1] += ell[i] * value
-            del field
-    return phi, grad
+                    np.multiply(potential, multiplier, out=scratch)
+                    field = scipy.fft.irfftn(scratch, s=shape, workers=-1)
+                for sl, values in _interpolate_field_chunks(
+                    points, (field,), box, periodic=True, method=method, vox_offset=0.5,
+                    origin=-box / 2, dtype=dtype,
+                ):
+                    x = points[sl]
+                    s = np.sqrt(geometry.conformal_factor(x, R_curv))
+                    ell, slope = _lagrange(sigma, s)
+                    value = values[:, 0]
+                    if component == 0:
+                        phi[sl] += ell[i] * value
+                        grad_s = -s[:, None]**3 * x / (2.0 * R_curv**2)
+                        grad[sl] += (slope[i] * value)[:, None] * grad_s
+                    else:
+                        grad[sl, component - 1] += ell[i] * value
+                del field
+        return phi, grad
+
+    def _long_gradient(self, points: NDArray) -> tuple[NDArray, NDArray]:
+        """Long-range potential phi_L and its chart gradient at chart points."""
+        q = geometry.inverse_stereo(points, self.R_curv)
+        phi = self.harmonics.synthesis(self.coefficients, q)
+        grad = geometry.chart_gradient(
+            points, self.harmonics.gradient(self.coefficients, q), self.R_curv,
+        )
+        return phi, grad
 
 
-def _chart_gradient(x: NDArray, gradient: NDArray, R_curv: float) -> NDArray:
+def displacement_potential(
+    kh: NDArray,
+    pk: NDArray,
+    R_curv: float,
+    nmesh: int,
+    seed: int,
+    *,
+    paired: bool = False,
+    dtype: np.dtype = np.float64,
+) -> DodecahedralPotential:
     r"""
-    Chart gradient d phi/dx_i from the gradient on the unit S^3 (R^4 tangent vectors).
+    Displacement potential of the first-order dodecahedral IC.
 
-    :math:`\partial_i \phi = \sum_\mu g_\mu \, \partial q_\mu / \partial x_i` for the inverse
-    projection :math:`q = (R^2 - r^2, 2R x)/(R^2 + r^2)`.
-    """
-    denom = R_curv**2 + np.einsum('ij,ij->i', x, x)
-    g0, gv = gradient[:, 0], gradient[:, 1:]
-    xg = np.einsum('ij,ij->i', x, gv)
-    return ((2.0 * R_curv / denom)[:, None] * gv
-            - (4.0 * (R_curv**2 * g0 + R_curv * xg) / denom**2)[:, None] * x)
-
-
-def long_part(points: NDArray, nodes_x: NDArray, noise: NDArray, R_curv: float,
-              split: ShortSplit) -> tuple[NDArray, NDArray]:
-    r"""
-    Long-range potential phi_L and its chart gradient at the given chart points.
-
-    The noise at the domain nodes is projected on the orthonormal invariant
-    harmonics of degree n <= ``split.n_long`` (the analysis transform, the
-    transpose of the synthesis), each coefficient is multiplied by
-    lambda_L,n, and the field and its gradient are synthesized at the points.
-    The same noise drives the short part, so the two parts add up to the
-    kernel lambda_n.
-    """
-    harmonics = InvariantHarmonics(split.n_long, R_curv, oversample=_EULER_OVERSAMPLE)
-    coefficients = harmonics.analysis(geometry.inverse_stereo(nodes_x, R_curv), noise)
-    coefficients = {n: split.lam_long[n] * b for n, b in coefficients.items()}
-    q = geometry.inverse_stereo(points, R_curv)
-    phi = harmonics.synthesis(coefficients, q)
-    grad = _chart_gradient(points, harmonics.gradient(coefficients, q), R_curv)
-    return phi, grad
-
-
-def displacement_potential(points: NDArray, kh: NDArray, pk: NDArray, R_curv: float, nmesh: int,
-                           seed: int, *, paired: bool = False, method: str = 'cic',
-                           compensate: bool = False,
-                           dtype: np.dtype = np.float64) -> tuple[NDArray, NDArray]:
-    r"""
-    Displacement potential phi and its chart gradient at chart points in the domain.
-
-    ``nmesh`` cells of the chart mesh span the domain's chart width. The
-    spectrum (kh, pk) and all lengths are in the internal units of the run.
-    ``paired`` flips the sign of the noise. ``method`` and ``compensate``
-    choose how the short part's mesh fields reach the points.
+    White noise at the domain nodes of the chart mesh, convolved with the
+    kernel :math:`\lambda_n = \sqrt{P(k_n)}/k_n^2`, tapered at the mesh
+    resolution. ``nmesh`` cells of the chart mesh span the domain's chart
+    width. The spectrum (kh, pk) and all lengths are in the internal units
+    of the run. ``paired`` flips the sign of the noise.
     """
     start = time.time()
     n, spacing = dodecahedral_mesh(R_curv, nmesh)
@@ -726,18 +688,21 @@ def displacement_potential(points: NDArray, kh: NDArray, pk: NDArray, R_curv: fl
         f'Dodecahedral field: chart mesh {n}^3 of spacing {spacing:.4f}, {len(nodes)} noise '
         f'nodes in the domain; split scale {split.split_scale:.4f}, truncation '
         f'{split.truncation:.4f}, long part to degree {split.n_long}, taper at k = {k_taper:.4e}')
-    phi_short, grad_short = short_part(points, nodes, noise, n, spacing, R_curv, split,
-                                       method=method, compensate=compensate, dtype=dtype)
-    log.info(f'Dodecahedral field: short part done ({time.time() - start:.1f} s)')
-    phi_long, grad_long = long_part(points, node_positions(nodes, n, spacing), noise, R_curv, split)
-    log.info(f'Dodecahedral field: long part done ({time.time() - start:.1f} s)')
-    return phi_short + phi_long, grad_short + grad_long
+    potential = DodecahedralPotential(nodes, noise, n, spacing, R_curv, split, dtype)
+    log.info(f'Dodecahedral field: potential built ({time.time() - start:.1f} s)')
+    return potential
 
 
-def dodecahedral_lpt1(x: NDArray, kh: NDArray, pk: NDArray, R_curv: float, nmesh: int,
-                      seed: int, *, g1: float, aHf1: float, paired: bool = False,
-                      method: str = 'cic', compensate: bool = False,
-                      dtype: np.dtype = np.float64) -> tuple[NDArray, NDArray]:
+def dodecahedral_lpt1(
+    x: NDArray,
+    potential: DodecahedralPotential,
+    *,
+    g1: float,
+    aHf1: float,
+    method: str = 'cic',
+    compensate: bool = False,
+    dtype: np.dtype = np.float64,
+) -> tuple[NDArray, NDArray]:
     r"""
     Zel'dovich positions and velocities of particles at chart positions x.
 
@@ -748,27 +713,19 @@ def dodecahedral_lpt1(x: NDArray, kh: NDArray, pk: NDArray, R_curv: float, nmesh
     ----------
     x : ndarray of shape (N, 3)
         Unperturbed chart positions inside the domain, in internal units.
-    kh, pk : ndarray
-        Tabulated linear power spectrum at the target redshift.
-    R_curv : float
-        Curvature radius of S^3, in the units of x.
-    nmesh : int
-        Cells of the chart mesh across the domain's chart width.
-    seed : int
-        Seed of the node noise.
+    potential : DodecahedralPotential
+        Displacement potential, from :func:`displacement_potential`.
     g1 : float
         First-order growth coefficient.
     aHf1 : float
         Velocity prefactor :math:`a H(a) f(a)`.
-    paired : bool
-        Flip the sign of the noise.
     method : {'ngp', 'cic', 'tsc'}
         Interpolation of the short part's mesh fields to the particles.
     compensate : bool
         Divide that interpolation's window out first, for particles off the
         mesh nodes.
     dtype : np.dtype
-        Precision of the mesh fields and of the returned velocities.
+        Precision of the returned velocities.
 
     Returns
     -------
@@ -779,9 +736,14 @@ def dodecahedral_lpt1(x: NDArray, kh: NDArray, pk: NDArray, R_curv: float, nmesh
         converts to the snapshot convention.
     """
     dtype = np.dtype(dtype)
-    _, grad = displacement_potential(x, kh, pk, R_curv, nmesh, seed, paired=paired, method=method,
-                                     compensate=compensate, dtype=dtype)
-    displacement = -grad / geometry.conformal_factor(x, R_curv)[:, None]**2
+    start = time.time()
+    _, grad = potential.gradient(x, method=method, compensate=compensate)
+    log.info(
+        f'Dodecahedral field: gradient at {len(x)} particles '
+        f'({time.time() - start:.1f} s)'
+    )
+    conformal = geometry.conformal_factor(x, potential.R_curv)
+    displacement = -grad / conformal[:, None]**2
     xpert = np.array(x, dtype=np.result_type(x.dtype, dtype), copy=True)
     xpert += g1 * displacement
     vpert = (g1 * aHf1 * displacement).astype(dtype)

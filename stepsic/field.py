@@ -1043,3 +1043,118 @@ def node_noise(nodes: NDArray, n: int, spacing: float, R_curv: float, seed: int)
         noise[start:start + len(block)] = (
             np.sqrt(2.0) * philox_complex_gaussian(counters, key).real * np.sqrt(volume))
     return noise
+
+
+# --- Dodecahedral chart mesh, images and kernel tables -----------------------
+#
+# The short part of the dodecahedral potential is convolved on a cubic mesh
+# in the chart (DodecahedralPotential in stepsic/lpt.py). The mesh, the I*
+# images of the domain nodes, the scale nodes of the kernel's factorization
+# and the kernel's Fourier transform are set here.
+
+# Rank of the factorization of the chart kernel in s = sqrt(Omega).
+_RANK = 3
+
+# Cells between the farthest source the kernel reaches and the edge of the
+# chart mesh, for the stencil of the image deposit.
+_EDGE_CELLS = 2
+
+# Samples of the kernel's Fourier transform per pi / (chord of r_t).
+_TRANSFORM_SAMPLES = 16
+
+
+def dodecahedral_mesh(R_curv: float, nmesh: int) -> tuple[int, float]:
+    r"""
+    Cells per side and spacing h of the cubic chart mesh of the short part.
+
+    ``nmesh`` cells span the domain's chart width 2w, so h = 2w/nmesh.
+    Geodesic balls are Euclidean balls in the chart. The point within
+    geodesic distance r_t of the domain that lies farthest along a chart axis
+    is beyond the edge midpoint on that axis, at
+    :math:`E = R \tan((\chi^* + r_t/R)/2)`, where :math:`\chi^*` is the angle
+    of the midpoint. The cube spans [-L/2, L/2] with L/2 at least E plus
+    ``_EDGE_CELLS`` cells. It therefore holds every source the kernel reaches
+    from the domain, and no periodic copy of a source reaches the domain. The
+    cell count is even and FFT-friendly.
+    """
+    half_width = geometry.chart_half_width(R_curv)
+    spacing = 2.0 * half_width / nmesh
+    n = scipy.fft.next_fast_len(
+        int(np.ceil(2.0 * (_axis_reach(R_curv) / spacing + _EDGE_CELLS))), real=True)
+    while n % 2:
+        n = scipy.fft.next_fast_len(n + 1, real=True)
+    return n, spacing
+
+
+def _axis_reach(R_curv: float) -> float:
+    """Largest chart coordinate within geodesic distance r_t of the domain."""
+    chi_star = 2.0 * np.arctan(geometry.chart_half_width(R_curv) / R_curv)
+    chi_t = DODECAHEDRAL_TRUNCATION_PER_SPLIT * DODECAHEDRAL_SPLIT_SCALE_PER_R
+    return R_curv * np.tan(0.5 * (chi_star + chi_t))
+
+
+def _radial_reach(R_curv: float) -> float:
+    """Largest chart radius within geodesic distance r_t of the domain."""
+    chi_t = DODECAHEDRAL_TRUNCATION_PER_SPLIT * DODECAHEDRAL_SPLIT_SCALE_PER_R
+    return R_curv * np.tan(0.5 * (geometry.vertex_angle() + chi_t))
+
+
+def scale_nodes(R_curv: float) -> NDArray:
+    """Chebyshev nodes in s = sqrt(Omega) from the radial reach to the center."""
+    lo = np.sqrt(geometry.conformal_factor(np.array([_radial_reach(R_curv), 0.0, 0.0]), R_curv))
+    hi = np.sqrt(2.0)
+    order = np.arange(_RANK)
+    return 0.5 * (lo + hi) + 0.5 * (hi - lo) * np.cos((2 * order + 1) * np.pi / (2 * _RANK))
+
+
+def node_images(nodes: NDArray, n: int, spacing: float, R_curv: float):
+    """
+    Chart positions of the I* images of domain nodes within reach of the domain.
+
+    Yields batches of image positions with the indices of their sources in
+    ``nodes``.
+
+    An image g q lies within the vertex angle chi_v of g, and the kernel
+    reaches chi_v + r_t/R from the domain center, so only elements g within
+    2 chi_v + r_t/R = 53.7 degrees of the identity contribute: the 12 at 36
+    degrees. The next elements are 60 degrees away.
+    """
+    radial, axial = _radial_reach(R_curv), _axis_reach(R_curv)
+    for g in geometry.istar_neighbors():
+        for start in range(0, len(nodes), _NODES_PER_BATCH):
+            block = nodes[start:start + _NODES_PER_BATCH]
+            q = geometry.inverse_stereo(node_positions(block, n, spacing), R_curv)
+            x = geometry.stereo_project(geometry.quat_mult(g, q), R_curv)
+            keep = (np.einsum('ij,ij->i', x, x) <= radial**2) & np.all(np.abs(x) <= axial, axis=1)
+            yield x[keep], start + np.flatnonzero(keep)
+
+
+def kernel_transform(split: ShortSplit, R_curv: float, spacing: float,
+                      sigma: NDArray) -> CubicSpline:
+    r"""
+    3D Fourier transform of the short kernel as a function of chord length.
+
+    By the chord identity :math:`|Q - Q'| = |x - x'| s(x) s(x')`, the kernel
+    between chart points is f(|x - x'| s s'), with
+    :math:`f(u) = K_S(2R \arcsin(u/2R))`. The transform of
+    :math:`f(c|x|)` is :math:`\hat f(k/c)/c^3`, with
+    :math:`\hat f(\kappa) = 4\pi \int_0^{u_t} f(u) u^2 \,
+    \mathrm{sinc}(\kappa u) \, du`. It is tabulated up to the largest
+    \kappa = |k|/c on the mesh.
+    """
+    chord_t = 2.0 * R_curv * np.sin(split.truncation / (2.0 * R_curv))
+    kappa_max = np.sqrt(3.0) * np.pi / spacing / np.min(sigma)**2
+    band = len(split.lam_spectral) / R_curv
+    n_u = max(2001, int(np.ceil(_POINTS_PER_PERIOD * (kappa_max + band) * chord_t / (2.0 * np.pi))) + 1)
+    u = np.linspace(0.0, chord_t, n_u)
+    f = _truncated_kernel(split.lam_spectral, 2.0 * np.arcsin(u / (2.0 * R_curv)), R_curv,
+                          split.truncation)
+    weight = np.full(n_u, u[1] - u[0])
+    weight[[0, -1]] *= 0.5
+    integrand = 4.0 * np.pi * f * u**2 * weight
+    kappa = np.linspace(0.0, kappa_max, int(np.ceil(_TRANSFORM_SAMPLES * kappa_max * chord_t / np.pi)) + 2)
+    transform = np.empty(len(kappa))
+    for start in range(0, len(kappa), _DEGREES_PER_BLOCK):
+        block = slice(start, start + _DEGREES_PER_BLOCK)
+        transform[block] = np.sinc(np.outer(kappa[block], u) / np.pi) @ integrand
+    return CubicSpline(kappa, transform)

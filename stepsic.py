@@ -42,6 +42,7 @@ from stepsic.data import CosmoData
 from stepsic.field import (
     complementary_shell_factors,
     cubic_voxels,
+    dodecahedral_mesh,
     generate_delta_k,
     white_noise,
 )
@@ -51,7 +52,13 @@ from stepsic.particles import (
     create_dodecahedral_random_particles,
     create_shell_particles,
 )
-from stepsic.lpt import dodecahedral_lpt1, dodecahedral_mesh, log_lpt, lpt1, lpt2
+from stepsic.lpt import (
+    displacement_potential,
+    dodecahedral_lpt1,
+    log_lpt,
+    lpt1,
+    lpt2,
+)
 from stepsic import geometry
 from stepsic.parameters import CosmoParameters
 from stepsic.multiresolution import create_nres_mass_map, density_samples, multiresolution_lpt
@@ -263,11 +270,14 @@ def main():
                     shell_factors=shell_factors, dtype=params['DTYPE'])
 
         elif params['GEOMETRY'] == 'dodecahedral':
+            potential = displacement_potential(
+                kh, pk, float(np.asarray(params['R_CURV'])), params['NMESH'],
+                params['SEED'], paired=params['PAIRED'], dtype=params['DTYPE'])
             xpert, vpert = dodecahedral_lpt1(
-                ic_orig.pos, kh, pk, float(np.asarray(params['R_CURV'])),
-                params['NMESH'], params['SEED'], g1=g1, aHf1=aHf1,
-                paired=params['PAIRED'], method=params['INTERPOLATION'],
+                ic_orig.pos, potential, g1=g1, aHf1=aHf1,
+                method=params['INTERPOLATION'],
                 compensate=params['COMPENSATE'], dtype=params['DTYPE'])
+            del potential
             log_lpt(x=ic_orig.pos, xpert=xpert, vpert=vpert, title='1LPT')
             ic.pos = xpert
             ic.vel = vpert

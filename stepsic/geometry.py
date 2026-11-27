@@ -553,6 +553,20 @@ def conformal_factor(x: NDArray, R_curv: float) -> NDArray:
     return 2.0 * R_curv * R_curv / (R_curv * R_curv + r2)
 
 
+def chart_gradient(x: NDArray, gradient: NDArray, R_curv: float) -> NDArray:
+    r"""
+    Chart gradient d phi/dx_i from the gradient on the unit S^3 (R^4 tangent vectors).
+
+    :math:`\partial_i \phi = \sum_\mu g_\mu \, \partial q_\mu / \partial x_i` for the inverse
+    projection :math:`q = (R^2 - r^2, 2R x)/(R^2 + r^2)`.
+    """
+    denom = R_curv**2 + np.einsum('ij,ij->i', x, x)
+    g0, gv = gradient[:, 0], gradient[:, 1:]
+    xg = np.einsum('ij,ij->i', x, gv)
+    return ((2.0 * R_curv / denom)[:, None] * gv
+            - (4.0 * (R_curv**2 * g0 + R_curv * xg) / denom**2)[:, None] * x)
+
+
 def stereo_vel_transform(q_in: NDArray, q_out: NDArray,
                          x_in: NDArray, x_out: NDArray,
                          v: NDArray, R_curv: float) -> NDArray:
