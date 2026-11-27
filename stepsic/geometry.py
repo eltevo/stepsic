@@ -348,3 +348,239 @@ def create_binner(params: dict) -> SphericalBinner | CylindricalBinner:
         )
     else:
         raise ValueError(f"Unknown GEOMETRY '{geometry}'.")
+
+
+# --- Dodecahedral geometry ---------------------------------------------------
+#
+# The Poincare dodecahedral space S^3/I*, where I* is the binary icosahedral
+# group of 120 unit quaternions acting by left multiplication. Points are unit
+# quaternions q = (q0, q1, q2, q3) on the unit S^3, and the fundamental
+# domain is the Voronoi cell of e0 = (1, 0, 0, 0). The conventions follow
+# StePS/src/pds_group.h, because StePS reads the quaternions and positions
+# that stepsic writes. Functions take quaternions of shape (..., 4).
+
+# Golden ratio
+TAU = (1.0 + np.sqrt(5.0)) / 2.0
+
+N_ISTAR = 120
+
+# Componentwise tolerance for equal quaternions; PDS_QUAT_EPS in StePS.
+QUAT_EPS = 1e-9
+
+E0 = np.array([1.0, 0.0, 0.0, 0.0])
+
+# Quaternions compared with all of I* at once; one block of dot products is
+# (65536, 120) float64, about 63 MB.
+_QUATERNIONS_PER_CHUNK = 65536
+
+# s, s^-1, t, t^-1 with s^3 = t^5 = (st)^2 = -1; PDS_GEN in StePS.
+_GENERATORS = np.array([
+    [0.5, 0.5, 0.5, 0.5],                    # s
+    [0.5, -0.5, -0.5, -0.5],                 # s^-1
+    [TAU / 2.0, 1.0 / (2.0 * TAU), 0.5, 0.0],   # t
+    [TAU / 2.0, -1.0 / (2.0 * TAU), -0.5, 0.0],  # t^-1
+])
+
+_ISTAR_CACHE: NDArray | None = None
+
+
+def quat_mult(p: NDArray, q: NDArray) -> NDArray:
+    """Hamilton product p q of quaternion arrays, broadcast over (..., 4)."""
+    p, q = np.asarray(p, dtype=np.float64), np.asarray(q, dtype=np.float64)
+    r = np.empty(np.broadcast_shapes(p.shape, q.shape))
+    r[..., 0] = p[..., 0]*q[..., 0] - p[..., 1]*q[..., 1] - p[..., 2]*q[..., 2] - p[..., 3]*q[..., 3]
+    r[..., 1] = p[..., 0]*q[..., 1] + p[..., 1]*q[..., 0] + p[..., 2]*q[..., 3] - p[..., 3]*q[..., 2]
+    r[..., 2] = p[..., 0]*q[..., 2] - p[..., 1]*q[..., 3] + p[..., 2]*q[..., 0] + p[..., 3]*q[..., 1]
+    r[..., 3] = p[..., 0]*q[..., 3] + p[..., 1]*q[..., 2] - p[..., 2]*q[..., 1] + p[..., 3]*q[..., 0]
+    return r
+
+
+def quat_conj(q: NDArray) -> NDArray:
+    """Quaternion conjugate, the inverse of a unit quaternion."""
+    q = np.asarray(q, dtype=np.float64)
+    return q * np.array([1.0, -1.0, -1.0, -1.0])
+
+
+def normalize_quaternions(q: NDArray) -> NDArray:
+    """Quaternions scaled to unit norm."""
+    q = np.asarray(q, dtype=np.float64)
+    return q / np.linalg.norm(q, axis=-1, keepdims=True)
+
+
+def istar() -> NDArray:
+    """
+    The 120 elements of I*, shape (120, 4), with the identity first.
+
+    The group is closed breadth-first from the generators on the first call
+    and cached read-only.
+    """
+    global _ISTAR_CACHE
+    if _ISTAR_CACHE is not None:
+        return _ISTAR_CACHE
+
+    elements = [np.array([1.0, 0.0, 0.0, 0.0])]
+    queue = [np.array([1.0, 0.0, 0.0, 0.0])]
+    while queue:
+        cur = queue.pop(0)
+        for gen in _GENERATORS:
+            new = normalize_quaternions(quat_mult(cur, gen))
+            if not any(np.all(np.abs(new - e) < QUAT_EPS) for e in elements):
+                elements.append(new)
+                queue.append(new)
+    if len(elements) != N_ISTAR:
+        raise RuntimeError(
+            f'I* BFS generation produced {len(elements)} elements, expected {N_ISTAR}'
+        )
+    _ISTAR_CACHE = np.array(elements)
+    _ISTAR_CACHE.setflags(write=False)
+    return _ISTAR_CACHE
+
+
+def in_dodecahedral_domain(q: NDArray, eps: float = QUAT_EPS) -> NDArray:
+    """
+    Mask of the unit quaternions inside the fundamental domain.
+
+    q is inside when it is at least as close to e0 as to any element of
+    I*, i.e. q0 >= q . g - eps for every g.
+    """
+    q = np.asarray(q, dtype=np.float64)
+    rows = q.reshape(-1, 4)
+    group = istar()
+    inside = np.empty(rows.shape[0], dtype=bool)
+    for start in range(0, rows.shape[0], _QUATERNIONS_PER_CHUNK):
+        block = rows[start:start + _QUATERNIONS_PER_CHUNK]
+        dots = np.tensordot(block, group, axes=([-1], [1]))  # (block, 120)
+        inside[start:start + block.shape[0]] = np.all(
+            dots <= block[:, 0][:, None] + eps, axis=-1)
+    return inside.reshape(q.shape[:-1])
+
+
+def wrap_dodecahedral(q: NDArray) -> NDArray:
+    """
+    Unit quaternions moved into the fundamental domain.
+
+    Each q is mapped to conj(g) q, where g is the element of I* nearest
+    to q.
+    """
+    q = np.asarray(q, dtype=np.float64)
+    rows = q.reshape(-1, 4)
+    group = istar()
+    wrapped = np.empty_like(rows)
+    for start in range(0, rows.shape[0], _QUATERNIONS_PER_CHUNK):
+        block = rows[start:start + _QUATERNIONS_PER_CHUNK]
+        dots = np.tensordot(block, group, axes=([-1], [1]))  # (block, 120)
+        best = np.argmax(dots, axis=-1)                      # (block,)
+        gconj = quat_conj(group[best])                       # (block, 4)
+        wrapped[start:start + block.shape[0]] = normalize_quaternions(quat_mult(gconj, block))
+    return wrapped.reshape(q.shape)
+
+
+# Stereographic chart x_i = R q_i / (1 + q0), centered on e0 (StePS
+# convention). R is R_CURV in the internal length unit.
+
+def chart_half_width(R_curv: float) -> float:
+    r"""
+    Largest chart coordinate :math:`\max |x_i|` over the fundamental domain.
+
+    :math:`\pm i, \pm j, \pm k \in I^*`, so each chart axis is a twofold
+    symmetry axis of the domain and meets its boundary at the midpoint of
+    an edge. Along :math:`x_1`, :math:`q = (\cos\chi, \sin\chi, 0, 0)` leaves
+    the domain where :math:`q_0 = q \cdot g` first holds, at
+    :math:`\tan\chi^* = \min_{g_1 > 0} (1 - g_0)/g_1` (:math:`\chi^* =
+    20.905°`). The chart coordinate there is
+    :math:`R \tan(\chi^*/2) = 0.18448\,R`.
+    """
+    group = istar()
+    group = group[group[:, 1] > 0.0]
+    chi = np.min(np.arctan2(1.0 - group[:, 0], group[:, 1]))
+    return R_curv * np.tan(chi / 2.0)
+
+
+def istar_neighbors() -> NDArray:
+    """
+    The 12 elements of I* nearest the identity, shape (12, 4).
+
+    They lie 36 degrees from e0, and their cells share a face with the
+    fundamental domain.
+    """
+    group = istar()
+    return group[np.isclose(group[:, 0], np.cos(np.pi / 5.0))]
+
+
+def vertex_angle() -> float:
+    r"""
+    Geodesic angle from e0 to a vertex of the domain, 22.239 degrees.
+
+    A vertex is equidistant from e0 and from three mutually adjacent
+    neighbors :math:`g_1, g_2, g_3`, so it spans the null space of the rows
+    :math:`g_k - e_0`.
+    """
+    nbr = istar_neighbors()
+    g1, others = nbr[0], nbr[1:]
+    adjacent = others[np.isclose(others @ g1, np.max(others @ g1))]
+    g2 = adjacent[0]
+    g3 = adjacent[1 + np.argmax(adjacent[1:] @ g2)]
+    vertex = np.linalg.svd(np.stack([g1 - E0, g2 - E0, g3 - E0]))[2][-1]
+    return float(np.arccos(abs(vertex[0])))
+
+
+def stereo_project(q: NDArray, R_curv: float) -> NDArray:
+    """Chart positions x = R q[1:] / (1 + q0) of unit quaternions."""
+    q = np.asarray(q, dtype=np.float64)
+    return R_curv * q[..., 1:] / (1.0 + q[..., 0])[..., None]
+
+
+def inverse_stereo(x: NDArray, R_curv: float) -> NDArray:
+    """Unit quaternions ((R^2 - r^2), 2Rx) / (R^2 + r^2) of chart positions."""
+    x = np.asarray(x, dtype=np.float64)
+    r2 = np.sum(x * x, axis=-1)
+    denom = R_curv * R_curv + r2
+    q = np.empty(x.shape[:-1] + (4,))
+    q[..., 0] = (R_curv * R_curv - r2) / denom
+    q[..., 1:] = 2.0 * R_curv * x / denom[..., None]
+    return q
+
+
+def conformal_factor(x: NDArray, R_curv: float) -> NDArray:
+    r"""
+    Conformal factor :math:`\Omega = 2R^2 / (R^2 + r^2)` of the chart.
+
+    A chart length dx is a physical length :math:`\Omega\,dx` on the sphere
+    of radius R, and a chart volume :math:`d^3x` is :math:`\Omega^3 d^3x`.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    r2 = np.sum(x * x, axis=-1)
+    return 2.0 * R_curv * R_curv / (R_curv * R_curv + r2)
+
+
+def stereo_vel_transform(q_in: NDArray, q_out: NDArray,
+                         x_in: NDArray, x_out: NDArray,
+                         v: NDArray, R_curv: float) -> NDArray:
+    r"""
+    Chart velocities carried along by the move from q_in to q_out.
+
+    The move is the isometry :math:`\bar g = q_{out}\,\bar q_{in}` of
+    :func:`wrap_dodecahedral`; the velocity is lifted to the tangent space of
+    :math:`S^3` at q_in, rotated by :math:`\bar g` and projected back to the
+    chart at q_out. Matches ``pds_stereo_vel_transform`` in StePS.
+    """
+    q_in, q_out = np.asarray(q_in, dtype=np.float64), np.asarray(q_out, dtype=np.float64)
+    x_in, x_out = np.asarray(x_in, dtype=np.float64), np.asarray(x_out, dtype=np.float64)
+    v = np.asarray(v, dtype=np.float64)
+
+    # Jacobian of the inverse projection at x_in
+    r2 = np.sum(x_in * x_in, axis=-1)
+    D = R_curv * R_curv + r2
+    D2 = D * D
+    xv = np.sum(x_in * v, axis=-1)
+    u = np.empty(np.broadcast_shapes(x_in.shape[:-1], v.shape[:-1]) + (4,))
+    u[..., 0] = -4.0 * R_curv * R_curv * xv / D2
+    u[..., 1:] = (2.0 * R_curv * (D[..., None] * v - 2.0 * x_in * xv[..., None])
+                  / D2[..., None])
+
+    gbar = quat_mult(q_out, quat_conj(q_in))
+    w = quat_mult(gbar, u)
+
+    # Jacobian of the projection at q_out
+    s = 1.0 / (1.0 + q_out[..., 0])
+    return s[..., None] * (R_curv * w[..., 1:] - x_out * w[..., 0][..., None])

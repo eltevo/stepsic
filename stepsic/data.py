@@ -45,12 +45,16 @@ class CosmoData:
         Box length along the z axis, in the same units as ``pos``.
     R_sim : float, optional
         Radius of the simulation volume, in the same units as ``pos``.
+    quat : ndarray of shape (N, 4), optional
+        Unit quaternions on S^3 (dodecahedral geometry only).
+    R_curv : float, optional
+        Curvature radius of S^3, in the same units as ``pos`` (dodecahedral geometry only).
 
     Notes
     -----
     Arrays are stored by reference. Unit conversions modify them in place.
     """
-    def __init__(self, id=None, pos=None, vel=None, mass=None, Lbox=None, R_sim=None):
+    def __init__(self, id=None, pos=None, vel=None, mass=None, Lbox=None, R_sim=None, quat=None, R_curv=None):
         if pos is None:
             raise ValueError('Particle positions must be provided!')
         if id is None:
@@ -65,6 +69,8 @@ class CosmoData:
         self.mass = mass  # Particle masses
         self.Lbox = Lbox  # Linear size of the simulation volume (in z direction)
         self.R_sim = R_sim  # Radius of the simulation volume
+        self.quat = quat  # Unit quaternions of the positions (dodecahedral only)
+        self.R_curv = R_curv  # Curvature radius of S^3 (dodecahedral only)
 
         # Calculated values
         self.N_part = self.id.size  # Number of particles
@@ -92,8 +98,8 @@ class CosmoData:
         ----------
         params : dict
             Unit scales ``UNIT_L_IN_CM``, ``UNIT_V_IN_KMPS``, and ``UNIT_M_IN_G``.
-            The particle arrays are scaled in place; ``Lbox`` and ``R_sim``
-            follow the positions.
+            The particle arrays are scaled in place; ``Lbox``, ``R_sim`` and
+            ``R_curv`` follow the positions.
         """
         length = params['UNIT_L_IN_CM'] / UNIT_L
         self.pos *= length
@@ -101,6 +107,8 @@ class CosmoData:
             self.Lbox *= length
         if self.R_sim is not None:
             self.R_sim *= length
+        if self.R_curv is not None:
+            self.R_curv *= length
         self.vel *= params['UNIT_V_IN_KMPS'] / UNIT_V
         self.mass *= params['UNIT_M_IN_G'] / UNIT_M
 
@@ -111,8 +119,8 @@ class CosmoData:
         ----------
         params : dict
             Unit scales ``UNIT_L_IN_CM``, ``UNIT_V_IN_KMPS``, and ``UNIT_M_IN_G``.
-            The particle arrays are scaled in place; ``Lbox`` and ``R_sim``
-            follow the positions.
+            The particle arrays are scaled in place; ``Lbox``, ``R_sim`` and
+            ``R_curv`` follow the positions.
         """
         length = params['UNIT_L_IN_CM'] / UNIT_L
         self.pos /= length
@@ -120,6 +128,8 @@ class CosmoData:
             self.Lbox /= length
         if self.R_sim is not None:
             self.R_sim /= length
+        if self.R_curv is not None:
+            self.R_curv /= length
         self.vel /= params['UNIT_V_IN_KMPS'] / UNIT_V
         self.mass /= params['UNIT_M_IN_G'] / UNIT_M
 
@@ -138,7 +148,9 @@ class CosmoData:
             )
         log.info(f'Loaded snapshot from {path} with box size {Lbox} (internal units).')
         R_sim = CosmoIO.get_simulation_radius(path)
-        instance = cls(id=ids, pos=pos, vel=vel, mass=mass, Lbox=Lbox, R_sim=R_sim)
+        R_curv = CosmoIO.get_curvature_radius(path)
+        instance = cls(id=ids, pos=pos, vel=vel, mass=mass, Lbox=Lbox, R_sim=R_sim,
+                       R_curv=R_curv)
         return instance
     def save_snapshot(self, path: Path, **io_kwargs):
         """Save the snapshot data to a file."""
@@ -150,7 +162,8 @@ class CosmoData:
         Rescale the particle positions to fit the input box size.
 
         Cubical loads are stretched until ``Lbox`` equals ``LBOX[2]``,
-        spherical and cylindrical loads until ``R_sim`` equals ``R_3D``. The
+        spherical and cylindrical loads until ``R_sim`` equals ``R_3D``,
+        dodecahedral loads until ``R_curv`` equals ``R_CURV``. The
         stretched period of a cylindrical load must equal ``LBOX[2]``. The
         stretch is uniform about the origin, where a spherical load is
         centred and through which a cylindrical load's axis runs.
@@ -195,6 +208,26 @@ class CosmoData:
             self.Lbox *= scale
             self.R_sim = params['R_3D']
             return
+        elif params['GEOMETRY'] == 'dodecahedral':
+            if self.R_curv is None:
+                raise ValueError(
+                    'Cannot rescale snapshot: the input glass header has no '
+                    'R_curvature_Mpc to stretch to R_CURV from.'
+                )
+            # The chart scales with R (x = R q / (1 + q0)), so stretching the
+            # positions keeps every quaternion.
+            R_curv = float(np.asarray(params['R_CURV']))
+            scale = R_curv / self.R_curv
+            log.info('Rescaling the snapshot size to fit the desired curvature radius...')
+            to_config = 1.0 if params['HINDEPENDENT'] else params['H']
+            unit = 'Mpc/h' if params['HINDEPENDENT'] else 'Mpc'
+            log.info(f'Target curvature radius: {R_curv / to_config:.10g} {unit}, loaded curvature radius: {self.R_curv:.10g} {unit}.')
+            self.pos *= scale
+            self.Lbox *= scale
+            if self.R_sim is not None:
+                self.R_sim *= scale
+            self.R_curv = R_curv
+            return
         else:
             # this should never happen 
             raise ValueError(f'Unknown geometry type: {params["GEOMETRY"]}')
@@ -215,6 +248,9 @@ class CosmoData:
             V_sim = params['R_3D']**2 * params['LBOX'][2] * np.pi
         elif params['GEOMETRY'] == 'cubical':
             V_sim = np.prod(params['LBOX'])
+        elif params['GEOMETRY'] == 'dodecahedral':
+            # Physical volume of the domain, Vol(S^3) / 120 = 2 pi^2 R^3 / 120
+            V_sim = np.pi**2 * float(np.asarray(params['R_CURV']))**3 / 60.0
         omega_m_box = (M_tot / V_sim) / params['RHO_CRIT']
         if np.isclose(omega_m_box, params['OMEGA_M'], rtol=1e-9):
             log.info(f'Omega_m calculated from particle masses: {omega_m_box = :.6f}')
@@ -227,7 +263,10 @@ class CosmoData:
         # Calculate mass statistics after rescaling
         self.mass_list = np.unique(self.mass)
         log.info(f'Number of different masses: {self.mass_list.size}')
-        self.M_box = params['RHO_MEAN'] * np.prod(params['LBOX'])
+        if params['GEOMETRY'] != 'dodecahedral':
+            # Mass per FFT box of the multiresolution IC, which dodecahedral
+            # ICs do not use
+            self.M_box = params['RHO_MEAN'] * np.prod(params['LBOX'])
 
     def center_snapshot(self, params):
         """
@@ -241,6 +280,10 @@ class CosmoData:
         params : dict
             Dictionary containing the cosmological parameters.
         """
+        if params['GEOMETRY'] == 'dodecahedral':
+            # the dodecahedral particle load is generated centred on the domain centre;
+            # a Center-of-Interest shift would break the quaternion mapping
+            return
         log.info('Centering the particles around the Center-of-Interest...')
         # move the particles to the center of the box
         Lbox_half = np.multiply(params['LBOX'], 0.5)

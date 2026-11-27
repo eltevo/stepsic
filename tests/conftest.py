@@ -57,6 +57,7 @@ def tiny_chunks(monkeypatch):
     monkeypatch.setattr(
         "stepsic.multiresolution._ACCUMULATION_PARTICLES_PER_CHUNK", 5
     )
+    monkeypatch.setattr("stepsic.geometry._QUATERNIONS_PER_CHUNK", 7)
 
 
 @pytest.fixture(scope="session")

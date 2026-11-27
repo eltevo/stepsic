@@ -45,14 +45,59 @@ from stepsic.field import (
     generate_delta_k,
     white_noise,
 )
-from stepsic.particles import create_grid, create_particles, create_shell_particles
+from stepsic.particles import (
+    create_grid,
+    create_particles,
+    create_dodecahedral_random_particles,
+    create_shell_particles,
+)
 from stepsic.lpt import log_lpt, lpt1, lpt2
+from stepsic import geometry
 from stepsic.parameters import CosmoParameters
 from stepsic.multiresolution import create_nres_mass_map, density_samples, multiresolution_lpt
 from stepsic.units import UNIT_L
 
 log = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
+
+
+def finalize_dodecahedral_ic(ic, params):
+    """
+    Dodecahedral IC wrapped into the fundamental domain, with quaternions.
+
+    Particles displaced out of the domain are moved back by the nearest
+    element of I*, and their velocities follow by the exact Jacobian of that
+    move. ``ic.quat`` receives the unit quaternions of all positions, which
+    the HDF5 writer stores for StePS. Positions and R_CURV are both in
+    internal units here; the quaternions depend only on x / R_CURV, and the
+    velocity transform is linear, so the later unit conversions leave both
+    consistent. Modifies ``ic`` in place.
+    """
+    R = float(np.asarray(params['R_CURV']))
+    # Map the particles block by block, so only one block of float64
+    # temporaries is alive next to the quaternion array.
+    chunk = geometry._QUATERNIONS_PER_CHUNK
+    quat = np.empty((ic.N_part, 4))
+    inside = np.empty(ic.N_part, dtype=bool)
+    for start in range(0, ic.N_part, chunk):
+        block = slice(start, start + chunk)
+        quat[block] = geometry.inverse_stereo(ic.pos[block], R)
+        inside[block] = geometry.in_dodecahedral_domain(quat[block])
+    n_out = int(np.sum(~inside))
+    if n_out > 0:
+        log.info(
+            f'Dodecahedral: wrapping {n_out} particle(s) displaced outside the '
+            f'fundamental domain (of {ic.N_part}).'
+        )
+        q_in = quat[~inside]
+        q_wrapped = geometry.wrap_dodecahedral(q_in)
+        x_wrapped = geometry.stereo_project(q_wrapped, R)
+        ic.vel[~inside] = geometry.stereo_vel_transform(
+            q_in, q_wrapped, ic.pos[~inside], x_wrapped,
+            ic.vel[~inside], R).astype(ic.vel.dtype)
+        ic.pos[~inside] = x_wrapped.astype(ic.pos.dtype)
+        quat[~inside] = q_wrapped
+    ic.quat = quat
 
 
 def main():
@@ -90,9 +135,18 @@ def main():
         ic_orig = CosmoData(pos=pos)
         del pos
     elif params['TYPE'] == 'random':
-        pos = create_particles(
-            npart=params['NPART'], boxsize=params['LBOX'], seed=params['SEED'])
-        ic_orig = CosmoData(pos=pos.astype(params['DTYPE']))
+        if params['GEOMETRY'] == 'dodecahedral':
+            # Equal-mass Poisson load, the starting point for StePS glass making
+            pos, mass = create_dodecahedral_random_particles(params)
+            ic_orig = CosmoData(
+                pos=pos.astype(params['DTYPE']),
+                mass=mass.astype(params['DTYPE']),
+            )
+            del mass
+        else:
+            pos = create_particles(
+                npart=params['NPART'], boxsize=params['LBOX'], seed=params['SEED'])
+            ic_orig = CosmoData(pos=pos.astype(params['DTYPE']))
     ic_orig.rescale_snapshot_mass(params)
     ic_orig.center_snapshot(params)
     # The unperturbed path shifts the original arrays in place. LPT paths bind
@@ -241,6 +295,9 @@ def main():
 
         ic.periodic_shift(params)
 
+    if params['GEOMETRY'] == 'dodecahedral':
+        finalize_dodecahedral_ic(ic, params)
+
     # Convert the IC from internal units to the output conventions and units
     if params['GEOMETRY'] == 'spherical':
         log.info('Restoring the sphere to its center of interest...')
@@ -258,13 +315,22 @@ def main():
         log.info('Converting the IC to H0 dependent units...')
         ic.pos /= params['H']
         ic.mass /= params['H']
-        params['LBOX'] /= params['H']
+        if params['GEOMETRY'] == 'dodecahedral':
+            params['R_CURV'] = np.asarray(params['R_CURV']) / params['H']
+        else:
+            params['LBOX'] /= params['H']
         params['COI'] /= params['H']
         params['R_3D'] /= params['H']
         params['D_4D'] /= params['H']
 
     # The header describes the configured volume, in the units of the particles
-    ic.Lbox, ic.R_sim = params['LBOX'][2], params['R_3D']
+    if params['GEOMETRY'] == 'dodecahedral':
+        # Box size: the domain's chart width; radius: its geodesic inradius
+        ic.R_curv = float(np.asarray(params['R_CURV']))
+        ic.Lbox = 2.0 * geometry.chart_half_width(ic.R_curv)
+        ic.R_sim = ic.R_curv * np.pi / 10.0
+    else:
+        ic.Lbox, ic.R_sim = params['LBOX'][2], params['R_3D']
     ic.from_internal_units(params)
 
     # Save the generated files
@@ -278,6 +344,8 @@ def main():
         'dtype': params['DTYPE'],
         'SimulationRadius': ic.R_sim,
     }
+    if params['GEOMETRY'] == 'dodecahedral':
+        header['R_curvature_Mpc'] = ic.R_curv
     ic.save_snapshot(path=run_dir / 'ic.hdf5', fmt=params['IC_FORMAT'], **header)
     if params['LPTORDER'] > 0 and params['SAVE_WHITE_NOISE']:
         with h5py.File(run_dir / 'ic_white_noise.hdf5', 'w') as f:

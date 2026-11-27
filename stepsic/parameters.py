@@ -187,8 +187,9 @@ _COSMO_DISPLAY: tuple[Param, ...] = tuple(
 # Parameter table - IC parameters
 IC_PARAMS: tuple[Param, ...] = (
     # -- Geometry, box, and scale --------------------------------------
-    Param('GEOMETRY', ptype=PType.STRING, label="Geometry", choices=('cylindrical', 'spherical', 'cubical')),
-    Param('LBOX', ptype=PType.ARRAY, label="Box size [X, Y, Z]", h_scaled=True, h_display=True),
+    Param('GEOMETRY', ptype=PType.STRING, label="Geometry", choices=('cylindrical', 'spherical', 'cubical', 'dodecahedral')),
+    Param('LBOX', ptype=PType.ARRAY, label="Box size [X, Y, Z]", h_scaled=True, h_display=True,
+          condition=lambda P: P.get('GEOMETRY') != 'dodecahedral'),
     Param('PERIODIC', ptype=PType.ARRAY, label="Periodicity [X, Y, Z]", array_dtype=bool),
     Param('REDSHIFT',                  label="Target redshift", fmt=".2f"),
     Param('LPTORDER', ptype=PType.INT, label="LPT order", choices=(0, 1, 2)),
@@ -223,6 +224,8 @@ IC_PARAMS: tuple[Param, ...] = (
     # -- Stereographic projection --------------------------------------
     Param('R_3D', label="Euclidean sim. radius", h_scaled=True, h_display=True, h_precision=4),
     Param('D_4D', label="Compact. sim. diameter", h_scaled=True, h_display=True, h_precision=4),
+    Param('R_CURV', label="Curvature radius", h_scaled=True, h_display=True, h_precision=4,
+          condition=lambda P: P.get('GEOMETRY') == 'dodecahedral'),
     Param('BIN_MODE', ptype=PType.STRING, label="Binning mode", choices=('omega', 'volume'), condition=lambda P: P.get('TYPE') == 'shell'),
     Param('NRBINS', ptype=PType.INT, label="Radial bins", condition=lambda P: P.get('TYPE') == 'shell'),
     Param('RCRIT', label="Constant-res. radius", h_scaled=True, h_display=True, h_precision=4,
@@ -265,10 +268,12 @@ IC_DERIVED: tuple[Param, ...] = (
 IC_CONSTRAINTS: tuple[Constraint, ...] = (
     # -- TYPE / GEOMETRY compatibility ---------------------------------
     Constraint(
-        check=lambda P: P.get('TYPE') != 'shell' or P.get('GEOMETRY') != 'cubical',
+        check=lambda P: P.get('TYPE') != 'shell' or P.get('GEOMETRY') not in ('cubical', 'dodecahedral'),
         message=lambda P: (
-            "TYPE='shell' is not valid for cubical geometry. "
-            "Use TYPE='grid' or TYPE='random' instead."
+            f"TYPE='shell' is not valid for {P['GEOMETRY']} geometry. "
+            + ("Use TYPE='random' or TYPE='glass' instead."
+               if P['GEOMETRY'] == 'dodecahedral' else
+               "Use TYPE='grid', TYPE='random' or TYPE='glass' instead.")
         ),
         level='error',
     ),
@@ -277,16 +282,86 @@ IC_CONSTRAINTS: tuple[Constraint, ...] = (
         message=lambda P: (
             f"TYPE='grid' is only valid for cubical geometry, "
             f"got GEOMETRY='{P['GEOMETRY']}'. "
-            f"Use TYPE='shell' for cylindrical/spherical geometries."
+            f"Use TYPE='shell' for cylindrical/spherical geometries "
+            f"and TYPE='random' or TYPE='glass' for dodecahedral."
         ),
         level='error',
     ),
     Constraint(
-        check=lambda P: P.get('TYPE') != 'random' or P.get('GEOMETRY') == 'cubical',
+        check=lambda P: P.get('TYPE') != 'random' or P.get('GEOMETRY') in ('cubical', 'dodecahedral'),
         message=lambda P: (
-            f"TYPE='random' is only valid for cubical geometry, "
-            f"got GEOMETRY='{P['GEOMETRY']}'. "
+            f"TYPE='random' is only valid for cubical and dodecahedral geometries "
+            f"(Poisson glass-making load), got GEOMETRY='{P['GEOMETRY']}'. "
             f"Use TYPE='shell' for cylindrical/spherical geometries."
+        ),
+        level='error',
+    ),
+
+    # -- Dodecahedral geometry (S^3/I*) ---------------------------------
+    Constraint(
+        check=lambda P: P.get('GEOMETRY') != 'dodecahedral' or 'LBOX' not in P,
+        message=lambda P: (
+            "LBOX is not used for GEOMETRY='dodecahedral': R_CURV sets the domain, "
+            "and NMESH sets the number of mesh cells across its width in the chart."
+        ),
+        level='warning',
+    ),
+    Constraint(
+        check=lambda P: P.get('GEOMETRY') != 'dodecahedral' or P.get('LPTORDER') == 0,
+        message=lambda P: "GEOMETRY='dodecahedral' supports LPTORDER = 0.",
+        level='error',
+    ),
+    Constraint(
+        check=lambda P: P.get('GEOMETRY') != 'dodecahedral' or not P.get('SAVE_WHITE_NOISE'),
+        message=lambda P: (
+            "GEOMETRY='dodecahedral' does not support SAVE_WHITE_NOISE: its field is "
+            "built from white noise at the mesh nodes inside the domain, not from a "
+            "Fourier white-noise field."
+        ),
+        level='error',
+    ),
+    Constraint(
+        check=lambda P: P.get('GEOMETRY') != 'dodecahedral' or P.get('IC_FORMAT') == 'hdf5',
+        message=lambda P: (
+            "GEOMETRY='dodecahedral' requires IC_FORMAT='hdf5': only the HDF5 "
+            "writer stores the /PartType1/Quaternions dataset that StePS reads."
+        ),
+        level='error',
+    ),
+    Constraint(
+        check=lambda P: P.get('GEOMETRY') != 'dodecahedral' or P.get('NMESH', 0) > 0,
+        message=lambda P: (
+            "GEOMETRY='dodecahedral' requires NMESH > 0: the multiresolution IC "
+            "(NMESH = 0) has no dodecahedral steps."
+        ),
+        level='error',
+    ),
+    Constraint(
+        check=lambda P: P.get('GEOMETRY') != 'dodecahedral' or not np.any(P.get('PERIODIC', [False])),
+        message=lambda P: (
+            "GEOMETRY='dodecahedral' requires PERIODIC=[false, false, false]: "
+            "StePS itself handles the identified faces of S^3/I*."
+        ),
+        level='error',
+    ),
+    Constraint(
+        check=lambda P: P.get('GEOMETRY') != 'dodecahedral' or P.get('COMOVING', True),
+        message=lambda P: (
+            "GEOMETRY='dodecahedral' requires COMOVING=true: the quaternion/velocity "
+            "consistency of the dodecahedral IC is only defined in comoving coordinates."
+        ),
+        level='error',
+    ),
+    Constraint(
+        check=lambda P: (
+            P.get('GEOMETRY') != 'dodecahedral'
+            or not (P.get('FIXED') or P.get('COMPLEMENTARY'))
+        ),
+        message=lambda P: (
+            "GEOMETRY='dodecahedral' supports PAIRED but not FIXED or "
+            "COMPLEMENTARY: both set the amplitude of every Fourier mode, and "
+            "the dodecahedral field has explicit mode amplitudes only on its "
+            "largest scales."
         ),
         level='error',
     ),

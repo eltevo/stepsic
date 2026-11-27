@@ -112,6 +112,8 @@ def _run_dirname(params: dict) -> str:
     elif params['GEOMETRY'] in ['spherical', 'cylindrical']:
         parts.append(f'R3D{params["R_3D"]:.0f}_D4D{params["D_4D"]:.0f}')
         parts.append(f'Lz{params["LBOX"][2]:.0f}')
+    elif params['GEOMETRY'] == 'dodecahedral':
+        parts.append(f'Rcurv{float(params["R_CURV"]):.0f}')
 
     parts.append(_resolution_tag(params))
 
@@ -291,6 +293,34 @@ class CosmoIO:
         with h5py.File(path, 'r') as hdf:
             header = hdf['/Header'].attrs if '/Header' in hdf else {}
             radius = float(header.get('SimulationRadius', 0.0))
+        return radius if np.isfinite(radius) and radius > 0.0 else None
+
+    @staticmethod
+    def get_curvature_radius(path: Path):
+        """
+        Retrieves the curvature radius of S^3 from an HDF5 snapshot header.
+
+        StePS and stepsic store it for the dodecahedral geometry as
+        ``R_curvature_Mpc``, in the length unit of the file: Mpc/h for
+        h-independent units, despite the name. Other formats carry no radius.
+
+        Parameters
+        ----------
+        path : pathlib.Path
+            Path to the snapshot file.
+
+        Returns
+        -------
+        radius : float or None
+            The radius in the length unit of the file, or ``None`` if the
+            header has no positive, finite ``R_curvature_Mpc``.
+        """
+        path = path.expanduser().resolve()
+        if CosmoIO._get_extension(path) not in ['hdf5', 'h5']:
+            return None
+        with h5py.File(path, 'r') as hdf:
+            header = hdf['/Header'].attrs if '/Header' in hdf else {}
+            radius = float(header.get('R_curvature_Mpc', 0.0))
         return radius if np.isfinite(radius) and radius > 0.0 else None
 
 
@@ -518,6 +548,7 @@ class CosmoIO:
             NumFilesPerSnapshot, Omega0, OmegaLambda, HubbleParam, and
             the Gadget Flag_* fields written below. Numeric values default
             to zero, except NumFilesPerSnapshot, which defaults to one.
+            R_curvature_Mpc is written only when given.
         """
         path = path.with_suffix('.hdf5')
         with h5py.File(path, 'w') as hdf_file:
@@ -549,9 +580,16 @@ class CosmoIO:
             h.attrs['Flag_Metals'] = float(kwargs.get('Flag_Metals', 0.0))
             h.attrs['Flag_Feedback'] = float(kwargs.get('Flag_Feedback', 0.0))
             h.attrs['Flag_Entropy_ICs'] = float(kwargs.get('Flag_Entropy_ICs', 0.0))
+            if 'R_curvature_Mpc' in kwargs:
+                # Curvature radius of S^3, in the length unit of the file
+                h.attrs['R_curvature_Mpc'] = float(kwargs['R_curvature_Mpc'])
 
             p = hdf_file.create_group(f"/PartType{part_type}")
             p.create_dataset('ParticleIDs', data=data.id)
             p.create_dataset('Coordinates', data=data.pos, dtype=dtype)
             p.create_dataset('Velocities', data=data.vel, dtype=dtype)
             p.create_dataset('Masses', data=data.mass, dtype=dtype)
+            if getattr(data, 'quat', None) is not None:
+                # Unit quaternions of the positions (dodecahedral geometry);
+                # StePS reads them instead of converting the positions
+                p.create_dataset('Quaternions', data=data.quat, dtype=np.float64)

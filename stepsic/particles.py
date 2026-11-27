@@ -25,7 +25,13 @@ import numpy as np
 from numpy.typing import NDArray
 
 from stepsic._typing import FloatVec3, IntVec3, RealField, Seed
-from stepsic.geometry import CylindricalBinner, SphericalBinner, create_binner
+from stepsic.geometry import (
+    CylindricalBinner,
+    SphericalBinner,
+    create_binner,
+    stereo_project,
+    wrap_dodecahedral,
+)
 from stepsic.rng import RNG
 
 log = logging.getLogger(__name__)
@@ -649,4 +655,42 @@ def create_shell_particles(params: dict) -> tuple[NDArray, NDArray]:
     else:
         raise ValueError(f"Unknown GEOMETRY '{geometry}'.")
 
+    return pos, mass
+
+
+def create_dodecahedral_random_particles(params: dict) -> tuple[NDArray, NDArray]:
+    """
+    Poisson particle load uniform on the dodecahedral domain.
+
+    ``NPART`` points uniform on :math:`S^3` are folded into the fundamental
+    domain by :func:`stepsic.geometry.wrap_dodecahedral`. I* tiles
+    :math:`S^3` by isometries, so the folded points are uniform in the
+    domain and carry equal masses; their normalization follows in
+    :meth:`stepsic.data.CosmoData.rescale_snapshot_mass`. StePS relaxes this
+    load into a glass.
+
+    Parameters
+    ----------
+    params : dict
+        Run parameters with ``'NPART'``, ``'SEED'`` and ``'R_CURV'``.
+
+    Returns
+    -------
+    pos : ndarray of shape (N, 3)
+        Chart positions.
+    mass : ndarray of shape (N,)
+        Unit masses.
+    """
+    R = float(np.asarray(params['R_CURV']))
+    n = int(params['NPART'])
+    rng = np.random.default_rng(params['SEED'])
+    q = rng.standard_normal((n, 4))
+    q /= np.linalg.norm(q, axis=1, keepdims=True)
+    q = wrap_dodecahedral(q)
+    pos = stereo_project(q, R)
+    log.info(
+        f'Dodecahedral Poisson load: {n} particles uniform on S^3/I* '
+        f'(R_curv = {R:.1f}); equal-mass, grid-free (for glass making).'
+    )
+    mass = np.ones(n, dtype=float)
     return pos, mass
