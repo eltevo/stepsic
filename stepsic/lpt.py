@@ -24,6 +24,7 @@ import numpy as np
 from stepsic._typing import ComplexField, IntVec3, RealField
 from stepsic.field import _x_slabs, fourier_vectors
 from stepsic.interpolation import _interpolate_field_chunks, compensation_factors
+from stepsic.units import UNIT_V
 
 log = logging.getLogger(__name__)
 
@@ -99,8 +100,8 @@ def log_lpt(
     xpert : ndarray of shape (N, 3)
         Perturbed particle positions [Mpc/h].
     vpert : ndarray of shape (N, 3)
-        Velocity values as supplied; raw LPT values precede the driver
-        conversion to km/s and the snapshot convention.
+        Raw LPT velocities in the internal velocity unit, before the
+        driver applies the snapshot convention.
     title : str, optional
         Label prefix for log messages (e.g. ``'1LPT'``).
     """
@@ -128,7 +129,8 @@ def log_lpt(
             f"d_max = {xmax[i]*1e3:.3f} kpc/h; d_avg = {xavg[i]*1e3:.3f} kpc/h ")
         log.info(
             f"{title} 'v{xi}' velocities:   "
-            f"v_max = {vmax[i]:.3f} km/s; v_avg = {vavg[i]:.3f} km/s")
+            f"v_max = {vmax[i]*UNIT_V:.3f} km/s; "
+            f"v_avg = {vavg[i]*UNIT_V:.3f} km/s")
     return
 
 
@@ -171,7 +173,8 @@ def lpt1(
     g1 : float
         First-order growth coefficient (usually 1).
     aHf1 : float
-        Velocity prefactor :math:`a H(a) f(a)` [km/s/Mpc].
+        Velocity prefactor :math:`a H(a) f(a)` [internal velocity unit
+        per Mpc/h].
     compensate : bool
         Apply MAS deconvolution before interpolation. Required for
         off-grid particle loads (e.g. glass); must be False for
@@ -187,8 +190,8 @@ def lpt1(
         Perturbed positions [Mpc/h].
     vpert : ndarray of shape (N, 3)
         Raw velocities: displacement [Mpc/h] times the velocity prefactor.
-        The driver divides by ``h`` for km/s and by ``sqrt(a)`` for
-        the Gadget snapshot convention.
+        The driver divides by ``sqrt(a)`` for the Gadget snapshot
+        convention and converts to the output velocity unit.
     """
     dtype = np.dtype(dtype)
     nvox = tuple(map(int, nvox))
@@ -274,9 +277,11 @@ def lpt2(
         Second-order growth coefficient
         (typically :math:`-\tfrac{3}{7}\,\Omega_m^{-1/143}`).
     aHf1 : float
-        First-order velocity prefactor :math:`a H f_1` [km/s/Mpc].
+        First-order velocity prefactor :math:`a H f_1` [internal
+        velocity unit per Mpc/h].
     aHf2 : float
-        Second-order velocity prefactor :math:`a H f_2` [km/s/Mpc].
+        Second-order velocity prefactor :math:`a H f_2` [internal
+        velocity unit per Mpc/h].
     compensate : bool
         Apply MAS deconvolution before interpolation (see `lpt1`).
     method : {'ngp', 'cic', 'tsc'}
@@ -290,8 +295,8 @@ def lpt2(
         Perturbed positions [Mpc/h].
     vpert : ndarray of shape (N, 3)
         Raw velocities: displacement [Mpc/h] times the velocity prefactor.
-        The driver divides by ``h`` for km/s and by ``sqrt(a)`` for
-        the Gadget snapshot convention.
+        The driver divides by ``sqrt(a)`` for the Gadget snapshot
+        convention and converts to the output velocity unit.
 
     See Also
     --------

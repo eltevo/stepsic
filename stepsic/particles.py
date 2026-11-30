@@ -328,7 +328,7 @@ def _compute_rcrit_zones(
         f'N_total={n_inside + n_outside}'
     )
     log.info(
-        f'Interior mass resolution: {mass_inside*1e11:.6e} Msol'
+        f'Interior mass resolution: {mass_inside*1e11:.6e} Msol/h'
     )
 
     return _RcritZones(
@@ -437,7 +437,7 @@ def create_spherical_shells(
         )
         log.info(
             f'Mass range: [{masses_per_bin[0]*1e11:.6e}, '
-            f'{masses_per_bin[-1]*1e11:.6e}] Msol'
+            f'{masses_per_bin[-1]*1e11:.6e}] Msol/h'
         )
 
         for j in range(n_bins):
@@ -453,7 +453,7 @@ def create_spherical_shells(
             pos[start:end] = radii[:, np.newaxis] * unit_vecs
             mass[start:end] = masses_per_bin[j]
 
-    log.info(f'Total mass: {np.sum(mass)*1e11:.6e} Msol')
+    log.info(f'Total mass: {np.sum(mass)*1e11:.6e} Msol/h')
     return pos, mass
 
 
@@ -568,7 +568,7 @@ def create_cylindrical_shells(
         )
         log.info(
             f'Mass range: [{masses_per_bin[0]*1e11:.6e}, '
-            f'{masses_per_bin[-1]*1e11:.6e}] Msol'
+            f'{masses_per_bin[-1]*1e11:.6e}] Msol/h'
         )
 
         for j in range(n_bins):
@@ -587,7 +587,7 @@ def create_cylindrical_shells(
 
             mass[start:end] = masses_per_bin[j]
 
-    log.info(f'Total mass: {np.sum(mass)*1e11:.6e} Msol')
+    log.info(f'Total mass: {np.sum(mass)*1e11:.6e} Msol/h')
     return pos, mass
 
 

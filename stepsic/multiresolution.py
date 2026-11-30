@@ -222,7 +222,8 @@ def multiresolution_lpt(
     g1, g2 : float
         First- and second-order displacement growth coefficients.
     aHf1, aHf2 : float
-        Velocity prefactors in km/s/Mpc for each order.
+        Velocity prefactors for each order [internal velocity unit per
+        Mpc/h].
     method : {'ngp', 'cic', 'tsc'}
         Particle interpolation method.
     compensate : bool
@@ -234,8 +235,9 @@ def multiresolution_lpt(
         Unwrapped displacements in Mpc/h, linearly interpolated in mass.
         Masses outside the table use the nearest endpoint.
     velocity : ndarray of shape (N, 3)
-        Raw LPT velocities. The driver divides by ``h`` for km/s and by
-        ``sqrt(a)`` for the Gadget snapshot convention.
+        Raw LPT velocities in the internal velocity unit. The driver
+        divides by ``sqrt(a)`` for the Gadget snapshot convention and
+        converts to the output velocity unit.
     """
     if order not in (1, 2) or len(hierarchy) != len(mass_levels) or not hierarchy:
         raise ValueError('LPT order and mass hierarchy must be valid')

@@ -69,7 +69,7 @@ class CosmoData:
         # Calculated values
         self.N_part = self.id.size  # Number of particles
         self.mass_list = None       # List of unique particle masses
-        self.M_box = None           # Total mass in the box (in Msol)
+        self.M_box = None           # Total mass in the box (in 1e11 Msol/h)
 
     def __copy__(self):
         cls = self.__class__
@@ -221,9 +221,9 @@ class CosmoData:
         else:
             self.mass *= params['OMEGA_M'] / omega_m_box
             log.info(f'Particle masses were rescaled to fit Omega_m = {params["OMEGA_M"]}')
-        log.info(f'Minimal particle mass: {np.min(self.mass)*1e11:.6e} Msol')
-        log.info(f'Maximal particle mass: {np.max(self.mass)*1e11:.6e} Msol')
-        log.info(f'Total mass in the box: {np.sum(self.mass)*1e11:.6e} Msol')
+        log.info(f'Minimal particle mass: {np.min(self.mass)*1e11:.6e} Msol/h')
+        log.info(f'Maximal particle mass: {np.max(self.mass)*1e11:.6e} Msol/h')
+        log.info(f'Total mass in the box: {np.sum(self.mass)*1e11:.6e} Msol/h')
         # Calculate mass statistics after rescaling
         self.mass_list = np.unique(self.mass)
         log.info(f'Number of different masses: {self.mass_list.size}')
