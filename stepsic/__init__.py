@@ -3,25 +3,37 @@ StePS initial-condition generator package.
 """
 
 import subprocess
+from pathlib import Path
 from textwrap import dedent
+
+_PACKAGE_DIR = Path(__file__).resolve().parent
 
 
 def get_git_revision_hash() -> str:
     try:
         # Returns the full hash (e.g., 'a1b2c3d4...')
-        return subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode('ascii').strip()
+        output = subprocess.check_output(
+            ['git', 'rev-parse', 'HEAD'], cwd=_PACKAGE_DIR
+        )
+        return output.decode('ascii').strip()
     except Exception:
         return "unknown"
 def get_git_short_hash() -> str:
     try:
         # Returns the short 7-character hash
-        return subprocess.check_output(['git', 'rev-parse', '--short', 'HEAD']).decode('ascii').strip()
+        output = subprocess.check_output(
+            ['git', 'rev-parse', '--short', 'HEAD'], cwd=_PACKAGE_DIR
+        )
+        return output.decode('ascii').strip()
     except Exception:
         return "unknown"
 def get_git_branch() -> str:
     try:
         # Returns the branch name (e.g., 'main', 'develop', or 'feature/physics-fix')
-        return subprocess.check_output(['git', 'rev-parse', '--abbrev-ref', 'HEAD']).decode('ascii').strip()
+        output = subprocess.check_output(
+            ['git', 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=_PACKAGE_DIR
+        )
+        return output.decode('ascii').strip()
     except Exception:
         return "unknown"
 
