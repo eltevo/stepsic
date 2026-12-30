@@ -185,11 +185,12 @@ def _quadratic_source_k(
     del work_k
 
     source_work_k = scipy.fft.rfftn(source, workers=-1)
-    phi2_k = np.zeros_like(phi1_k)
+    del source
+    source_k = np.zeros_like(phi1_k)
     for block in _mode_blocks(tuple((n - 1) // 2 for n in nvox)):
-        np.divide(source_work_k[block], scale, out=phi2_k[block])
-    del source, source_work_k
-    return phi2_k
+        np.divide(source_work_k[block], scale, out=source_k[block])
+    del source_work_k
+    return source_k
 
 
 def log_lpt(

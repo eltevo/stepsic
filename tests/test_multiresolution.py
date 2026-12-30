@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import scipy.fft
 
 from stepsic.field import cubic_voxels
-from stepsic.multiresolution import create_nres_mass_map, density_samples, multiresolution_lpt
+from stepsic.multiresolution import (
+    create_nres_mass_map,
+    density_samples,
+    multiresolution_lpt,
+)
 from stepsic.particles import create_grid
 
 
@@ -49,6 +54,56 @@ def test_multiresolution_lpt__aligns_levels_and_blends_linearly_in_mass(tiny_chu
     fine_weight = np.interp(masses, [1.0, 2.0], [1.0, 0.0])
     expected = fine * ((1.0 - fine_weight) + 3.0 * fine_weight)[:, None]
     np.testing.assert_allclose(mixed, expected, rtol=0.0, atol=1e-9 * np.abs(expected).max())
+
+
+@pytest.mark.parametrize("coarse", [(8, 8, 8), (6, 8, 14)])
+def test_multiresolution_lpt__second_order_shares_phase_origin(coarse) -> None:
+    """Second-order coupling at coincident coarse and fine mesh sites.
+
+    Two orthogonal waves give a source equal to their product. Both
+    the sum and difference lie strictly inside the coarse mesh.
+    """
+    shape = np.array(coarse)
+    hierarchy = [(shape, 2.0), (2 * shape, 1.0)]
+    box = 2.0 * shape
+    k = 2 * np.pi / box
+    ka = k * [1, 0, 0]
+    kb = k * [0, 1, 1]
+
+    def fields():
+        for nvox, cell in hierarchy:
+            nodes = np.moveaxis(np.indices(nvox), 0, -1) * cell
+            delta = np.cos(nodes @ ka) + np.cos(nodes @ kb)
+            yield scipy.fft.rfftn(delta)
+
+    # Each common node gets one particle from each mass level.
+    q = create_grid(coarse, 2.0, return_coords=False) - 0.5
+    masses = np.array([8.0, 1.0])
+    g2 = -3.0 / 7.0
+    disp, vel = multiresolution_lpt(
+        np.repeat(q, 2, axis=0),
+        np.tile(masses, len(q)),
+        masses,
+        hierarchy,
+        fields(),
+        order=2,
+        g1=0.0,
+        g2=g2,
+        aHf1=0.0,
+        aHf2=2.0,
+        method="cic",
+        compensate=False,
+    )
+
+    origin = -box / 2 + 0.5
+    nodes = q - origin
+    gradient = sum(
+        np.sin(nodes @ wave)[:, None] * wave / (2 * (wave @ wave))
+        for wave in (ka + kb, ka - kb)
+    )
+    expected = np.repeat(g2 * gradient, 2, axis=0)
+    np.testing.assert_allclose(disp, expected, rtol=0, atol=1e-13)
+    np.testing.assert_allclose(vel, 2 * expected, rtol=0, atol=1e-13)
 
 
 def test_mesh_hierarchy__cells_hold_one_particle_of_their_mass(capsys) -> None:

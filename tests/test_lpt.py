@@ -206,7 +206,7 @@ def test_lpt2__nonparallel_high_k_waves_do_not_fold_into_interior(
     np.testing.assert_allclose(psi, target, rtol=0, atol=2 * atol)
 
 
-def _reference_displacement(source_k, dk):
+def _reference_displacement(source_k, dk, *, coefficient=G2):
     """Displacement from normalized full-complex source modes."""
     axes = [2 * np.pi * np.fft.fftfreq(n, dk) for n in source_k.shape]
     k = np.ix_(*axes)
@@ -214,7 +214,7 @@ def _reference_displacement(source_k, dk):
     k2[0, 0, 0] = np.inf
     phi = -source_k / k2
     components = [np.fft.ifftn(1j * v * phi, norm="forward").real for v in k]
-    return G2 * np.stack(components, axis=-1)
+    return coefficient * np.stack(components, axis=-1)
 
 
 def test_lpt2__rectangular_padded_mesh_matches_doubled_reference(
@@ -261,6 +261,37 @@ def test_lpt2__rectangular_padded_mesh_matches_doubled_reference(
     np.testing.assert_allclose(disp, expected, rtol=0, atol=atol)
 
 
+def _direct_lpt2_displacement(delta, dk):
+    """Noncyclic direct-convolution 2LPT displacement for any parity."""
+    nvox = delta.shape
+    half = tuple(n // 2 for n in nvox)
+    modes = np.ix_(*(np.arange(-b, b + 1) for b in half))
+    density = np.fft.fftn(delta, norm="forward")[modes]
+    boundary = [2 * np.abs(p) == n for p, n in zip(modes, nvox)]
+    for plane in boundary:
+        density *= np.where(plane, 0.5, 1.0)
+    k = [2 * np.pi * p / (n * dk) for p, n in zip(modes, nvox)]
+    k2 = sum(v**2 for v in k)
+    k2[half] = np.inf
+    phi = -density / k2
+
+    def pairs(a, b):
+        return convolve(a, b, mode="full", method="direct")
+
+    source = 0
+    for i, j in combinations(range(3), 2):
+        mixed = np.where(boundary[i] | boundary[j], 0, k[i] * k[j] * phi)
+        source += pairs(k[i] ** 2 * phi, k[j] ** 2 * phi)
+        source -= pairs(mixed, mixed)
+
+    # The full convolution is centered at twice each input half-width.
+    interior = np.ix_(*(p[~plane] for p, plane in zip(modes, boundary)))
+    shifted = tuple(p + 2 * b for p, b in zip(interior, half))
+    source_k = np.zeros(nvox, dtype=complex)
+    source_k[interior] = source[shifted]
+    return _reference_displacement(source_k, dk)
+
+
 def test_lpt2__caller_supplied_nyquist_matches_direct_convolution(
     tiny_chunks,
 ) -> None:
@@ -275,34 +306,71 @@ def test_lpt2__caller_supplied_nyquist_matches_direct_convolution(
     delta = np.random.default_rng(7).normal(loc=1.5, size=nvox)
     delta_k = scipy.fft.rfftn(delta)
     _, psi = _isolated_lpt2(delta_k, nvox, dk)
-
-    modes = np.ix_(*(np.arange(-(n // 2), n // 2 + 1) for n in nvox))
-    density = np.fft.fftn(delta, norm="forward")[modes]
-    boundary = [2 * np.abs(p) == n for p, n in zip(modes, nvox)]
-    for plane in boundary:
-        density *= np.where(plane, 0.5, 1.0)
-    k = [2 * np.pi * p / (n * dk) for p, n in zip(modes, nvox)]
-    k2 = sum(v**2 for v in k)
-    k2[tuple(n // 2 for n in nvox)] = np.inf
-    phi = -density / k2
-
-    def pairs(a, b):
-        return convolve(a, b, mode="full", method="direct")
-
-    source = 0
-    for i, j in combinations(range(3), 2):
-        mixed = np.where(boundary[i] | boundary[j], 0, k[i] * k[j] * phi)
-        source += pairs(k[i] ** 2 * phi, k[j] ** 2 * phi)
-        source -= pairs(mixed, mixed)
-
-    # The full convolution spans -n through +n along each axis.
-    interior = np.ix_(*(np.arange(1 - n // 2, n // 2) for n in nvox))
-    shifted = tuple(p + n for p, n in zip(interior, nvox))
-    source_k = np.zeros(nvox, dtype=complex)
-    source_k[interior] = source[shifted]
-    expected = _reference_displacement(source_k, dk)
+    expected = _direct_lpt2_displacement(delta, dk)
 
     assert np.max(np.abs(expected)) > 1e-2
     # Compare every component to the FFT roundoff scale of the peak.
     atol = 1e-12 * np.max(np.abs(expected))
     np.testing.assert_allclose(psi, expected, rtol=0, atol=atol)
+
+
+def test_lpt__odd_mesh_keeps_outer_modes(tiny_chunks) -> None:
+    """Full-complex 1LPT and noncyclic 2LPT on an odd mesh.
+
+    The largest positive and negative indices are distinct on every
+    axis. At three times the largest index, the work mesh would fold
+    a pair of those modes onto the opposite outer mode.
+    """
+    nvox = (5, 7, 9)
+    dk = 1.5
+    delta = np.random.default_rng(11).normal(size=nvox)
+    delta_k = scipy.fft.rfftn(delta)
+    q = create_grid(nvox, dk, return_coords=False)
+    _, first = lpt1(q, delta_k, nvox, dk, g1=1, aHf1=1)
+    _, second = _isolated_lpt2(delta_k, nvox, dk)
+
+    # The first-order displacement is the negative potential gradient.
+    full = np.fft.fftn(delta, norm="forward")
+    linear = _reference_displacement(full, dk, coefficient=-1)
+    quadratic = _direct_lpt2_displacement(delta, dk)
+    first = first.reshape(*nvox, 3)
+    for got, expected in ((first, linear), (second, quadratic)):
+        atol = 1e-12 * np.max(np.abs(expected))
+        np.testing.assert_allclose(got, expected, rtol=0, atol=atol)
+
+
+def test_lpt__single_precision_through_padded_ffts(monkeypatch) -> None:
+    """Single-precision FFT buffers and particle outputs."""
+    nvox = (8, 10, 12)
+    dk = 1.25
+    q = create_grid(nvox, dk, return_coords=False)
+    # Keep position rounding below the tolerance on the displacement.
+    delta_k = 4 * white_noise(nvox, seed=19)
+
+    def solve(x, modes, dtype):
+        args = x, modes, nvox, dk
+        x1, v1 = lpt1(*args, 1.0, 2.5, dtype=dtype)
+        x2, v2 = lpt2(*args, 0.0, G2, 0.0, 4.0, dtype=dtype)
+        return x1 - x, v1, x2 - x, v2
+
+    reference = solve(q, delta_k, np.float64)
+
+    # Checking only the particle arrays misses upcasts on the work mesh.
+    def check_fft(transform, input_dtype, output_dtype):
+        def checked(field, *args, **kwargs):
+            assert field.dtype == input_dtype
+            result = transform(field, *args, **kwargs)
+            assert result.dtype == output_dtype
+            return result
+
+        monkeypatch.setattr(scipy.fft, transform.__name__, checked)
+
+    check_fft(scipy.fft.rfftn, np.float32, np.complex64)
+    check_fft(scipy.fft.irfftn, np.complex64, np.float32)
+    x = q.astype(np.float32)
+    modes = delta_k.astype(np.complex64)
+    single = solve(x, modes, np.float32)
+    for got, expected in zip(single, reference):
+        assert got.dtype == np.float32
+        atol = 1e-6 * np.max(np.abs(expected))
+        np.testing.assert_allclose(got, expected, rtol=0, atol=atol)
