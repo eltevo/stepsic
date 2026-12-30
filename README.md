@@ -147,7 +147,11 @@ The particle-count controls depend on `TYPE`: `NGRID` for a regular cubical grid
 `NMESH > 0` uses one FFT mesh for the displacement and velocity fields.
 `NMESH = 0` activates the adaptive multiscale mode used for variable-resolution StePS glass ICs.
 The `NMESHSAMPLES` parameter sets the number of sampled mesh levels.
-`INTERPOLATION` chooses the grid-to-particle assignment kernel (`ngp`, `cic`, or `tsc`), and `COMPENSATE` applies the corresponding compensation kernel (Cloud-in-Cell does not need compensation).
+`INTERPOLATION` chooses the grid-to-particle assignment kernel (`ngp`, `cic`, or `tsc`). `COMPENSATE` corrects for smoothing by that kernel when particles lie between mesh sites. Leave it off for a regular lattice whose particles coincide with the mesh sites.
+
+Two short waves can produce a long wave through their difference. Their sum can also appear as a long wave if the mesh is too coarse to represent it. To keep these contributions separate, [2LPT](stepsic/lpt.py) evaluates the quadratic products on a temporary mesh with 3/2 padding, rounding each axis up to an efficient FFT length. This preserves the linear input spectrum. Only modes strictly inside the original Nyquist planes contribute to the second-order displacement and velocity.
+
+The same calculation runs on each adaptive level. Padding increases the working memory for that level while particle interpolation still uses the original mesh. If a supplied linear field contains a wave on a Nyquist plane, its first-order motion along the plane survives and its normal component vanishes.
 
 `SEED`, `PAIRED`, and `FIXED` control the random phases and amplitudes for paired-and-fixed variance-reduction ICs.
 

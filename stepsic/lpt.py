@@ -17,13 +17,18 @@
 from __future__ import annotations
 
 import logging
+from itertools import combinations, product
+from math import prod
 
-import scipy
 import numpy as np
+import scipy
 
 from stepsic._typing import ComplexField, IntVec3, RealField
 from stepsic.field import _x_slabs, fourier_vectors
-from stepsic.interpolation import _interpolate_field_chunks, compensation_factors
+from stepsic.interpolation import (
+    _interpolate_field_chunks,
+    compensation_factors,
+)
 from stepsic.units import UNIT_V
 
 log = logging.getLogger(__name__)
@@ -71,17 +76,120 @@ def _apply_compensation(
 
 def _real_gradient(
     potential_k: ComplexField,
-    wavevector: RealField,
+    wavevectors: tuple[RealField, RealField, RealField],
+    axis: int,
     multiplier: complex,
     scratch_k: ComplexField,
     nvox: tuple[int, int, int],
     factors: tuple[RealField, RealField, RealField] | None,
 ) -> RealField:
-    np.multiply(potential_k, multiplier * wavevector, out=scratch_k)
+    # Only the normal derivative vanishes on a Nyquist plane.
+    derivative = multiplier * np.ix_(*wavevectors)[axis]
+    n = nvox[axis]
+    if n % 2 == 0:
+        derivative.flat[n // 2] = 0
+    np.multiply(potential_k, derivative, out=scratch_k)
     _apply_compensation(scratch_k, factors)
     return scipy.fft.irfftn(
         scratch_k, s=nvox, axes=(0, 1, 2), workers=-1,
     )
+
+
+def _mode_blocks(bounds: tuple[int, int, int]):
+    """Slices shared by two rFFT meshes at the same signed indices."""
+
+    def signed(limit):
+        yield slice(limit + 1)
+        if limit:
+            yield slice(-limit, None)
+
+    x, y, z = bounds
+    for sx, sy in product(signed(x), signed(y)):
+        yield sx, sy, slice(z + 1)
+
+
+def _padded_inverse(
+    work_k: ComplexField,
+    nvox: tuple[int, int, int],
+    work_nvox: tuple[int, int, int],
+    odd_axes: tuple[int, ...] = (),
+) -> RealField:
+    """Real field with symmetric native Nyquist representatives."""
+    # Signed blocks copy each native Nyquist bin onto both signs.
+    # The negative z copy is implicit in the real inverse.
+    for axis, n in enumerate(nvox):
+        if n % 2 == 0:
+            planes = np.moveaxis(work_k, axis, 0)
+            weight = 0.0 if axis in odd_axes else 0.5
+            planes[n // 2] *= weight
+            if axis != 2:
+                planes[-(n // 2)] *= weight
+    return scipy.fft.irfftn(work_k, s=work_nvox, workers=-1)
+
+
+def _quadratic_source_k(
+    delta_k: ComplexField,
+    phi1_k: ComplexField,
+    nvox: tuple[int, int, int],
+    boxsize: RealField,
+    dtype: np.dtype,
+) -> ComplexField:
+    """Dealiased tidal invariant inside the native Nyquist planes."""
+    # Sums reach 2B, with B = floor(n/2). The nearest image must
+    # lie beyond the last retained mode, B - 1 on even axes, B on odd.
+    work_nvox = tuple(
+        scipy.fft.next_fast_len(3 * (n // 2) + n % 2, real=True) for n in nvox
+    )
+    # Unnormalized Fourier coefficients scale with the cell count.
+    scale = prod(work_nvox) / prod(nvox)
+    # Fast lengths can change each axis's spacing by a different ratio.
+    spacing = boxsize / work_nvox
+    unit_k = fourier_vectors(work_nvox, 1.0, hermitian=True)
+    vectors = tuple(
+        (k / dx).astype(dtype, copy=False) for k, dx in zip(unit_k, spacing)
+    )
+
+    # Each signed block uses the same slices on both meshes, keeping
+    # index zero fixed. Only the occupied blocks need rewriting.
+    nx, ny, nz = work_nvox
+    work_k = np.zeros((nx, ny, nz // 2 + 1), dtype=phi1_k.dtype)
+    blocks = []
+    for block in _mode_blocks(tuple(n // 2 for n in nvox)):
+        components = [k[s] for k, s in zip(vectors, block)]
+        blocks.append((block, np.ix_(*components)))
+        np.multiply(delta_k[block], scale, out=work_k[block])
+
+    def deformation(i, j, out):
+        for block, k in blocks:
+            multiplier = k[i] * k[j] * scale
+            np.multiply(phi1_k[block], multiplier, out=out[block])
+        odd_axes = (i, j) if i != j else ()
+        return _padded_inverse(out, nvox, work_nvox, odd_axes)
+
+    # tr(H) = -delta with the mean removed. Accumulate twice the
+    # diagonal contribution before subtracting each mixed square.
+    work_k[0, 0, 0] = 0
+    source = _padded_inverse(work_k, nvox, work_nvox)
+    np.square(source, out=source)
+    for i in range(3):
+        diagonal = deformation(i, i, work_k)
+        np.square(diagonal, out=diagonal)
+        source -= diagonal
+        del diagonal
+    source *= 0.5
+    for i, j in combinations(range(3), 2):
+        mixed = deformation(i, j, work_k)
+        np.square(mixed, out=mixed)
+        source -= mixed
+        del mixed
+    del work_k
+
+    source_work_k = scipy.fft.rfftn(source, workers=-1)
+    phi2_k = np.zeros_like(phi1_k)
+    for block in _mode_blocks(tuple((n - 1) // 2 for n in nvox)):
+        np.divide(source_work_k[block], scale, out=phi2_k[block])
+    del source, source_work_k
+    return phi2_k
 
 
 def log_lpt(
@@ -160,6 +268,9 @@ def lpt1(
         \qquad
         \mathbf{v} = D_1 a H f \, \mathbf{\Psi}^{(1)}.
 
+    On each even axis's Nyquist plane, the normal derivative vanishes.
+    Tangential derivatives retain the full Poisson denominator.
+
     Parameters
     ----------
     x : ndarray of shape (N, 3)
@@ -196,11 +307,6 @@ def lpt1(
     dtype = np.dtype(dtype)
     nvox = tuple(map(int, nvox))
     wavevectors = fourier_vectors(nvox, dk, hermitian=True, dtype=dtype)
-    K = (
-        wavevectors[0][:, None, None],
-        wavevectors[1][None, :, None],
-        wavevectors[2][None, None, :],
-    )
     boxsize = np.asarray(nvox, dtype=dtype) * dk
     factors = (
         compensation_factors(nvox, dk, boxsize, method=method, dtype=dtype)
@@ -213,7 +319,7 @@ def lpt1(
     vpert = np.zeros(x.shape, dtype=dtype)
     for axis in range(3):
         displacement = _real_gradient(
-            phi_k, K[axis], -1j, scratch_k, nvox, factors,
+            phi_k, wavevectors, axis, -1j, scratch_k, nvox, factors
         )
         for sl, values in _interpolate_field_chunks(
             x, (displacement,), boxsize, origin=-boxsize / 2,
@@ -261,6 +367,11 @@ def lpt2(
         \qquad
         \phi^{(2)}(\mathbf{k}) = -\frac{S(\mathbf{k})}{|\mathbf{k}|^2}.
 
+    The quadratic products use a padded mesh. Only modes strictly
+    inside the native Nyquist planes enter the second-order solve.
+    On an input Nyquist plane, even derivatives split the mode equally
+    between both signs and odd derivatives along its normal vanish.
+
     Parameters
     ----------
     x : ndarray of shape (N, 3)
@@ -305,11 +416,6 @@ def lpt2(
     dtype = np.dtype(dtype)
     nvox = tuple(map(int, nvox))
     wavevectors = fourier_vectors(nvox, dk, hermitian=True, dtype=dtype)
-    K = (
-        wavevectors[0][:, None, None],
-        wavevectors[1][None, :, None],
-        wavevectors[2][None, None, :],
-    )
     boxsize = np.asarray(nvox, dtype=dtype) * dk
     factors = (
         compensation_factors(nvox, dk, boxsize, method=method, dtype=dtype)
@@ -317,44 +423,18 @@ def lpt2(
     )
 
     phi1_k = _poisson_solve(delta_k, wavevectors, dtype)
-    scratch_k = np.empty_like(phi1_k)
-
-    def deformation(i, j):
-        np.multiply(phi1_k, K[i], out=scratch_k)
-        np.multiply(scratch_k, K[j], out=scratch_k)
-        return scipy.fft.irfftn(
-            scratch_k, s=nvox, axes=(0, 1, 2), workers=-1,
-        )
-
-    dPxx = deformation(0, 0)
-    dPyy = deformation(1, 1)
-    # The diagonal contribution is dPxx*dPyy + dPzz*(dPxx + dPyy).
-    source = np.multiply(dPxx, dPyy)
-    np.add(dPxx, dPyy, out=dPxx)
-    del dPyy
-    dPzz = deformation(2, 2)
-    np.multiply(dPxx, dPzz, out=dPxx)
-    np.add(source, dPxx, out=source)
-    del dPxx, dPzz
-
-    for i, j in ((0, 1), (0, 2), (1, 2)):
-        dPij = deformation(i, j)
-        np.square(dPij, out=dPij)
-        np.subtract(source, dPij, out=source)
-        del dPij
-
-    phi2_k = scipy.fft.rfftn(source, workers=-1, overwrite_x=True)
-    del source
+    phi2_k = _quadratic_source_k(delta_k, phi1_k, nvox, boxsize, dtype)
     _poisson_solve(phi2_k, wavevectors, dtype, out=phi2_k)
 
+    scratch_k = np.empty_like(phi1_k)
     xpert = np.array(x, dtype=np.result_type(x.dtype, dtype), copy=True)
     vpert = np.zeros(x.shape, dtype=dtype)
     for axis in range(3):
         displacement1 = _real_gradient(
-            phi1_k, K[axis], -1j, scratch_k, nvox, factors,
+            phi1_k, wavevectors, axis, -1j, scratch_k, nvox, factors
         )
         displacement2 = _real_gradient(
-            phi2_k, K[axis], 1j, scratch_k, nvox, factors,
+            phi2_k, wavevectors, axis, 1j, scratch_k, nvox, factors
         )
         for sl, values in _interpolate_field_chunks(
             x, (displacement1, displacement2), boxsize,
