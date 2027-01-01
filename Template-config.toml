@@ -117,10 +117,10 @@ ROTATE = 0.0           # Add an angular velocity to the IC in rad / Gyr.
 # -- 3. Perturbation theory --------------------------------------------
 
 NMESH = 128            # Mesh size for calculating the displacements and velocities. !! Set to 0 for adaptive multiscale IC generation. !!
-LPTORDER = 2           # Order of the LPT. Options: 0 (no perturbation, glass-making mode), 1 (Zel'dovich), 2 (2LPT), 3 (3LPT).
+LPTORDER = 2           # 0 for an unperturbed load, 1 for Zel'dovich, 2 for 2LPT.
 REDSHIFT = 63          # Target redshift
 INTERPOLATION = "tsc"  # Grid-to-particle interpolation to calculate displacements and velocities. Options: "ngp", "cic", "tsc".
-COMPENSATE = true      # If `true`, the IC will be generated with a compensation kernel to pre-sharpen the field before interpolation. This is useful for reducing the smoothing effect of interpolation when using low-resolution meshes or high-order interpolation methods, especially in the case of glass IC where particles do not coincide with grid points. For regular lattices where particles coincide with grid points, this should be False.
+COMPENSATE = true      # Reduce interpolation smoothing. At mesh sites, leave this off for NGP and CIC and on for TSC, which still averages neighboring sites.
 SPHEREMODE = false     # If `true`, the IC will be generated in a spherical shell in k-space, otherwise it will be generated in a cubical box in k-space.
 PAIRED = false         # If `true`, the IC will have inverted phases.
 FIXED = false          # If `true`, the IC will have fixed amplitudes.

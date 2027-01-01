@@ -44,10 +44,10 @@ conda activate stepsic
 
 The conda environment is intended for working from the repository root: running `stepsic.py`, opening the notebooks, and using the validation scripts without an additional editable install step.
 
-Run the generator directly from the checkout:
+After preparing `my-ic.toml` as in the [quick start](#quick-start), run the generator from the checkout.
 
 ```bash
-python stepsic.py <config.toml>
+python stepsic.py my-ic.toml
 ```
 
 ### Minimal Python install
@@ -85,13 +85,12 @@ TYPE = "grid"
 NGRID = 128
 NMESH = 64
 
-# Apply second-order Lagrangian perturbation theory. This is trivially
-# preferred over Zel'dovich for any production run.
+# Apply second-order Lagrangian perturbation theory.
 LPTORDER = 2
 
-# Grid particles already sit on mesh points, so interpolation compensation is
-# not necessary for this run.
-COMPENSATE = false
+# TSC averages neighboring mesh values. Compensate for that smoothing.
+INTERPOLATION = "tsc"
+COMPENSATE = true
 
 # Keep the output directory easy to identify. Most important parameters
 # of the run will be encoded in the output name after the prefix.
@@ -104,15 +103,10 @@ Then run the full application driver:
 python stepsic.py my-ic.toml
 ```
 
-During startup, `stepsic.py` delegates the TOML parsing and compatibility checks
-to the library parameter layer, then prints the resolved run parameters. The
-output directory is built from those parameters under `output/`; the main
-snapshot is written as `ic.hdf5`, together with the generated white-noise and
-Fourier-space density fields when perturbations are enabled. To inspect an HDF5
-snapshot:
+The driver checks the configuration, prints the resolved parameters and writes `ic.hdf5` under `output/`. For a perturbed load, `SAVE_WHITE_NOISE = true` also saves the white noise and Fourier-space density. To identify the generator revision of a saved snapshot, use the HDF5 tools in the Conda environment.
 
 ```bash
-python validation/hdf5inspect.py output/<run-name>/ic.hdf5
+h5dump -a /Header/ProgramCommitID "output/<run-name>/ic.hdf5"
 ```
 
 For a production StePS run, the usual path is:
@@ -147,9 +141,9 @@ The particle-count controls depend on `TYPE`: `NGRID` for a regular cubical grid
 `NMESH > 0` uses one FFT mesh for the displacement and velocity fields.
 `NMESH = 0` activates the adaptive multiscale mode used for variable-resolution StePS glass ICs.
 The `NMESHSAMPLES` parameter sets the number of sampled mesh levels.
-`INTERPOLATION` chooses the grid-to-particle assignment kernel (`ngp`, `cic`, or `tsc`). `COMPENSATE` corrects for smoothing by that kernel when particles lie between mesh sites. Leave it off for a regular lattice whose particles coincide with the mesh sites.
+`INTERPOLATION` chooses the grid-to-particle kernel (`ngp`, `cic`, or `tsc`). `COMPENSATE` reduces the smoothing introduced by interpolation. At a mesh site, NGP and CIC return the value at that site, so leave compensation off. TSC still gives each adjacent site a weight of 1/8 along each axis and the central site a weight of 3/4. Use compensation for TSC even on a coincident lattice.
 
-Two short waves can produce a long wave through their difference. Their sum can also appear as a long wave if the mesh is too coarse to represent it. To keep these contributions separate, [2LPT](stepsic/lpt.py) evaluates the quadratic products on a temporary mesh with 3/2 padding, rounding each axis up to an efficient FFT length. This preserves the linear input spectrum. Only modes strictly inside the original Nyquist planes contribute to the second-order displacement and velocity.
+Two short waves can produce a long wave through their difference. Their sum can also appear as a long wave if the mesh is too coarse to represent it. To keep these contributions separate, [2LPT](stepsic/lpt.py) evaluates the quadratic products on a temporary mesh with 3/2 padding, rounding each axis up to an efficient FFT length. This preserves the linear input spectrum. The solver retains only the output modes strictly inside the original Nyquist planes for the second-order displacement and velocity.
 
 The same calculation runs on each adaptive level. Padding increases the working memory for that level while particle interpolation still uses the original mesh. If a supplied linear field contains a wave on a Nyquist plane, its first-order motion along the plane survives and its normal component vanishes.
 
@@ -165,7 +159,7 @@ The same calculation runs on each adaptive level. Padding increases the working 
 
 ## Validation
 
-The [validation/](validation/) directory contains end-to-end pipelines that reproduce every figure in the paper:
+The [validation campaigns](validation/README.md) measure the quantities shown in the paper. The paper's 2LPT results use products on the original mesh. Its archived snapshots, evolved simulations, figures and [benchmark](performance/README.md) describe that solver. Use [separate run directories](validation/README.md#solver-revisions-and-saved-runs) for the padded calculation.
 
 | Pipeline                                     | What it tests                                                       |
 | :------------------------------------------- | :------------------------------------------------------------------ |
@@ -177,7 +171,7 @@ The [validation/](validation/) directory contains end-to-end pipelines that repr
 | [`particle-loads/`](validation/particle-loads/) | All four particle-load configurations visualised |
 | [`field-statistics/`](validation/field-statistics/) | Cubic displacement and velocity field statistics |
 
-Run the paper campaigns at minimal resolution to verify your install:
+In a fresh checkout with empty campaign run directories, verify the installation at minimal resolution.
 
 ```bash
 bash validation/run.sh --group=paper --size=small --evaluation=report

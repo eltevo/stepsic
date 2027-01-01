@@ -1,6 +1,21 @@
 # Validation campaigns
 
-`validation/` contains the scripts that reproduce the manuscript figures and supporting measurements. Validation checks are campaign measurements or temporary verification probes; they do not add persistent tests to the repository pytest suite.
+`validation/` contains the scripts for the manuscript figures and supporting measurements.
+
+## Solver revisions and saved runs
+
+**Keep historical run directories intact.** The paper's 2LPT initial conditions used quadratic products on the original mesh. The padded solver at `36921d9` changes the second-order displacement and velocity. Old 2LPT snapshots, their descendants, plots and pass verdicts describe the solver that produced them. Use a fresh checkout with empty `runs/` directories for new measurements. Check for symlinks to shared data before running any campaign. A rerun can clear an existing directory even without `--force`.
+
+Check `/Header/ProgramCommitID` in the stepsic snapshots and the source hashes or local edits in the run record. Neither a profile match nor a cache hit identifies the solver reliably. A change to the solver alone can leave a manifest unchanged. Compare the actual snapshot files, since a symlink can keep its name and target path while the file contents change.
+
+| Campaigns | Results that depend on the 2LPT solver |
+|---|---|
+| `monofonic-agreement` | 2LPT particle and power comparisons and both sets of isolated-order results |
+| `field-statistics`, `slab-sampling`, `grid-power-recovery` | 2LPT histograms, transfers, fairness comparisons and power panels |
+| `periodic-embedding`, `spherical-ic` | 2LPT box sweeps, relative motion, monopoles, mesh and glass comparisons, and evolved pairs |
+| `cylindrical-lpt`, `periodic-lpt`, `spherical-evolution` | 2LPT starts, evolved statistics and comparisons with the published periodic reference |
+
+For `spherical-evolution`, check the generator revisions on **both** sides of the pair. Identical white noise and linear density can lead to different second-order fields. Particle loads, generated-noise 1LPT and purely linear controls such as slab covariance remain usable. For caller-supplied fields with populated Nyquist planes, check the first-order derivative convention too.
 
 ## Running campaigns
 
@@ -125,7 +140,7 @@ bash validation/periodic-embedding/run.sh --size=medium --step=7
 
 Profiles in `_profiles/experiments/` are passed with `--config`; each run gets its own root, `runs/custom/<sha256 of the profile file>`.
 
-For `monofonic-agreement`, check the `ProgramCommitID` attribute of `/Header` in the stepsic snapshots before interpreting archived `isolated_orders` results. The profile fixes the settings, while the solver revision determines whether the quadratic products were padded. If the snapshots used native mesh products, generate fresh 2LPT inputs and comparisons to measure the padded solver.
+For `monofonic-agreement`, the medium `isolated_orders` step reads snapshots from the six custom profiles below. Check the [solver revisions](#solver-revisions-and-saved-runs) in those inputs before aggregating them. The archived `8504990` results, including `output/isolated-orders.pdf`, describe native-mesh products. The separate `monofonic-agreement/runs/padded-2lpt-36921d9/` archive contains the padded comparison and its source hashes.
 
 - `monofonic-agreement`: `monofonic-512-lpt2.toml` is the configuration of the article figure. The six profiles `monofonic-{64,128,256}-lpt{1,2}.toml` provide the inputs of `run_monofonic_aliased` and `isolated_orders`; run them first, with one MPI rank so that monofonIC writes a single file. With one rank, Open MPI 5 binds monofonIC to a single core; set `PRTE_MCA_hwloc_default_binding_policy=none`.
 

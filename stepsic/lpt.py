@@ -288,9 +288,9 @@ def lpt1(
         Velocity prefactor :math:`a H(a) f(a)` [internal velocity unit
         per Mpc/h].
     compensate : bool
-        Apply MAS deconvolution before interpolation. Required for
-        off-grid particle loads (e.g. glass); must be False for
-        regular lattices where particles sit on grid nodes.
+        Apply MAS deconvolution before interpolation. At mesh sites,
+        leave this off for NGP and CIC and on for TSC, which still
+        averages neighboring sites.
     method : {'ngp', 'cic', 'tsc'}
         Interpolation kernel (default: ``'cic'``).
     dtype : np.dtype
